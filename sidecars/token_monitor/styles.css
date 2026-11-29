@@ -729,7 +729,14 @@ html, body {
   min-width: 0;
 }
 
-.model-tps {
+.model-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.model-tps, .model-cache {
   font-family: var(--tm-mono);
   font-variant-numeric: tabular-nums;
   font-size: 10.5px;
@@ -741,11 +748,11 @@ html, body {
   flex-shrink: 0;
 }
 
-.model-tps.fast {
+.model-tps.fast, .model-cache.high {
   color: var(--tm-ok);
 }
 
-.model-tps.slow {
+.model-tps.slow, .model-cache.low {
   color: var(--tm-warn);
 }
 
@@ -1220,6 +1227,24 @@ html, body {
   display: inline-block;
 }
 
+/* 中等及窄屏侧边栏（≤ 460px）下，「分模型消耗」头自动转为双行，避免模型名与速率/缓存徽标互相挤压 */
+@container (max-width: 460px) {
+  .model-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
+
+  .model-title-wrap {
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  .model-nums {
+    font-size: 11px;
+  }
+}
+
 /* Narrow Sidecar Responsive Rules */
 @container (max-width: 420px) {
   .topbar {
@@ -1273,22 +1298,6 @@ html, body {
 
   .speed-right {
     gap: 8px;
-  }
-
-  /* 分模型消耗在窄屏下自动转为双行：上行完整模型名 + 均速，下行消耗与费用，避免名称被挤压成 G... */
-  .model-head {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 2px;
-  }
-
-  .model-title-wrap {
-    justify-content: space-between;
-    width: 100%;
-  }
-
-  .model-nums {
-    font-size: 11px;
   }
 
   .call-item {
@@ -1345,5 +1354,10 @@ html, body {
   .range-btn {
     padding: 2px 6px;
     font-size: 11px;
+  }
+
+  .model-tps, .model-cache {
+    font-size: 10px;
+    padding: 1px 4px;
   }
 }

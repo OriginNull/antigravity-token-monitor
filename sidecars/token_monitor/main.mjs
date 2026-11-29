@@ -993,6 +993,7 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
           output: 0,
           total: 0,
           costUsd: 0,
+          savedUsd: 0,
           calls: 0,
           speedOutput: 0,
           speedDurationMs: 0,
@@ -1004,6 +1005,7 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
       bucket.output += c.output;
       bucket.total += callTotal;
       bucket.costUsd += cost;
+      bucket.savedUsd += saved;
       bucket.calls += 1;
       if (isAvgSpeedSample(c.output, c.durationMs, c.tps, c.durationEstimated)) {
         bucket.speedOutput += c.output;
@@ -1051,11 +1053,15 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
 
   const models = [...byModel.values()]
     .sort((a, b) => b.total - a.total)
-    .map(({ speedOutput: mOut, speedDurationMs: mDur, ...m }) => ({
-      ...m,
-      pct: totalTokens > 0 ? (m.total / totalTokens) * 100 : 0,
-      avgTps: mDur > 0 ? mOut / (mDur / 1000) : null,
-    }));
+    .map(({ speedOutput: mOut, speedDurationMs: mDur, ...m }) => {
+      const mInAll = m.input + m.cache;
+      return {
+        ...m,
+        pct: totalTokens > 0 ? (m.total / totalTokens) * 100 : 0,
+        cacheHitRate: mInAll > 0 ? (m.cache / mInAll) * 100 : 0,
+        avgTps: mDur > 0 ? mOut / (mDur / 1000) : null,
+      };
+    });
 
   // 保证年份列表至少包含当前年与目标年，按年份升序排列
   if (!byYear.has(currentYear)) {

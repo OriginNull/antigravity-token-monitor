@@ -686,12 +686,21 @@
           const mTps = fmtTps(m.avgTps, true);
           const mTone = tpsTone(m.avgTps, 100);
           const mTpsClass = mTone ? `model-tps ${mTone}` : 'model-tps';
+          const mInAll = (Number(m.input) || 0) + (Number(m.cache) || 0);
+          const mHit = Number(m.cacheHitRate) || 0;
+          const mHitText = mHit === 0 ? '0%' : `${mHit.toFixed(1)}%`;
+          const mCacheTone = mHit >= 80 ? 'high' : mHit < 50 ? 'low' : '';
+          const mCacheClass = mCacheTone ? `model-cache ${mCacheTone}` : 'model-cache';
+          const mCacheTitle = `缓存命中 ${fmtTokens(m.cache)} / 总输入 ${fmtTokens(mInAll)} · 省 ${fmtMoney(m.savedUsd, currency, cnyRate)}`;
           return `
             <div class="model-item">
               <div class="model-head">
                 <div class="model-title-wrap">
                   <span class="model-name" title="${esc(m.model)}">${esc(m.display)}</span>
-                  ${mTps ? `<span class="${mTpsClass}" title="周期内加权平均输出速度（含思考与首字等待）">${mTps}</span>` : ''}
+                  <div class="model-badges">
+                    ${mTps ? `<span class="${mTpsClass}" title="周期内加权平均输出速度（含思考与首字等待）">${mTps}</span>` : ''}
+                    ${mInAll > 0 ? `<span class="${mCacheClass}" title="${esc(mCacheTitle)}">缓存 ${mHitText}</span>` : ''}
+                  </div>
                 </div>
                 <span class="model-nums">${fmtTokens(m.total)} · ${fmtMoney(m.costUsd, currency, cnyRate)} (${Math.round(m.pct)}%)</span>
               </div>
