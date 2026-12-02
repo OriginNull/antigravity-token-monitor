@@ -14,6 +14,8 @@
     overviewEtag: '',
     lastOverviewPollAt: 0,
     lastOverviewData: null,
+    lastHeatmapKey: '',
+    heatmapCtx: null,
     lastConv: '',
     lastCurrentData: null,
     seenCallConv: '',
@@ -595,59 +597,92 @@
     const h2 = buildHalfWeeks(year, 6, 11, todayKey, daysMap);
     const cols = Math.max(h1.weeks.length, h2.weeks.length);
 
-    const renderHalf = ({ weeks, monthMarks }) => {
-      const padded = [...weeks];
-      while (padded.length < cols) {
-        padded.push(Array.from({ length: 7 }, () => ({ inRange: false, isFuture: false, rec: null })));
-      }
-      const monthsHtml = monthMarks
-        .map((m) => `<span style="left:${((m.weekIdx / cols) * 100).toFixed(2)}%">${m.label}</span>`)
-        .join('');
-      const colsHtml = padded
-        .map(
-          (col) => `
-            <div class="hm-week-col">
-              ${col
-                .map((cell) => {
-                  if (!cell.inRange) return '<span class="hm-cell empty-pad"></span>';
-                  if (cell.isFuture) return `<span class="hm-cell future-day" title="${esc(cell.key)}"></span>`;
-                  const tot = Number(cell.rec?.total) || 0;
-                  const lv = levelOf(tot);
-                  const isSel = state.overviewDate === cell.key;
-                  const isDim = Boolean(state.overviewDate && !isSel);
-                  return `<button type="button" data-day="${cell.key}" class="hm-cell hm-${lv}${isSel ? ' selected' : ''}${isDim ? ' dimmed' : ''}" aria-label="${esc(cell.key)}"></button>`;
-                })
-                .join('')}
-            </div>
-          `,
-        )
-        .join('');
-      return `
-        <div>
-          <div class="hm-half-months">${monthsHtml}</div>
-          <div class="hm-half-grid" style="grid-template-columns:repeat(${cols}, minmax(0, 1fr))">${colsHtml}</div>
-        </div>
-      `;
-    };
-
-    halvesEl.innerHTML = renderHalf(h1) + renderHalf(h2);
-
-    halvesEl.querySelectorAll('.hm-cell[data-day]').forEach((btn) => {
-      const dayKey = btn.dataset.day;
-      const rec = daysMap[dayKey] || null;
-      btn.addEventListener('mouseenter', () => setHeatmapReadout(dayKey, rec, currency, cnyRate));
-      btn.addEventListener('mouseleave', () => {
-        const curKey = state.overviewDate;
-        setHeatmapReadout(curKey, curKey ? daysMap[curKey] || null : null, currency, cnyRate);
+    // 将热力图交互上下文存到 state，配合事件委托在 DOM 复用时仍能获取最新币种/汇率与当日数据
+    state.heatmapCtx = { daysMap, currency, cnyRate };
+    if (!halvesEl.dataset.hmBound) {
+      halvesEl.dataset.hmBound = '1';
+      halvesEl.addEventListener('mouseover', (e) => {
+        const btn = e.target?.closest?.('.hm-cell[data-day]');
+        if (!btn || !state.heatmapCtx) return;
+        const { daysMap: map, currency: cur, cnyRate: rate } = state.heatmapCtx;
+        const dayKey = btn.dataset.day;
+        setHeatmapReadout(dayKey, map[dayKey] || null, cur, rate);
       });
-      btn.addEventListener('click', () => {
+      halvesEl.addEventListener('mouseleave', () => {
+        if (!state.heatmapCtx) return;
+        const { daysMap: map, currency: cur, cnyRate: rate } = state.heatmapCtx;
+        const curKey = state.overviewDate;
+        setHeatmapReadout(curKey, curKey ? map[curKey] || null : null, cur, rate);
+      });
+      halvesEl.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('.hm-cell[data-day]');
+        if (!btn) return;
+        const dayKey = btn.dataset.day;
         state.overviewDate = state.overviewDate === dayKey ? null : dayKey;
         state.yearMenuOpen = false;
         state.overviewEtag = '';
         syncRangeButtons();
         pollOverview(true).catch(() => {});
       });
-    });
+    }
+
+    const levelByDay = new Map();
+    for (const [k, rec] of Object.entries(daysMap)) {
+      levelByDay.set(k, levelOf(Number(rec?.total) || 0));
+    }
+    const hmDataKey = `${year}|${todayKey}|${hm.activeDays || 0}|${Object.keys(daysMap)
+      .sort()
+      .map((k) => `${k}:${levelByDay.get(k)}`)
+      .join(',')}`;
+
+    if (state.lastHeatmapKey === hmDataKey && halvesEl.children.length > 0) {
+      // 数据未变时原地更新选中/暗淡状态，避免切换统计周期时重建热力图 DOM 造成闪动或跳动
+      halvesEl.querySelectorAll('.hm-cell[data-day]').forEach((btn) => {
+        const dayKey = btn.dataset.day;
+        const isSel = state.overviewDate === dayKey;
+        const isDim = Boolean(state.overviewDate && !isSel);
+        btn.classList.toggle('selected', isSel);
+        btn.classList.toggle('dimmed', isDim);
+      });
+    } else {
+      state.lastHeatmapKey = hmDataKey;
+
+      const renderHalf = ({ weeks, monthMarks }) => {
+        const padded = [...weeks];
+        while (padded.length < cols) {
+          padded.push(Array.from({ length: 7 }, () => ({ inRange: false, isFuture: false, rec: null })));
+        }
+        const monthsHtml = monthMarks
+          .map((m) => `<span style="left:${((m.weekIdx / cols) * 100).toFixed(2)}%">${m.label}</span>`)
+          .join('');
+        const colsHtml = padded
+          .map(
+            (col) => `
+              <div class="hm-week-col">
+                ${col
+                  .map((cell) => {
+                    if (!cell.inRange) return '<span class="hm-cell empty-pad"></span>';
+                    if (cell.isFuture) return `<span class="hm-cell future-day" title="${esc(cell.key)}"></span>`;
+                    const lv = levelByDay.get(cell.key) ?? 0;
+                    const isSel = state.overviewDate === cell.key;
+                    const isDim = Boolean(state.overviewDate && !isSel);
+                    return `<button type="button" data-day="${cell.key}" class="hm-cell hm-${lv}${isSel ? ' selected' : ''}${isDim ? ' dimmed' : ''}" aria-label="${esc(cell.key)}"></button>`;
+                  })
+                  .join('')}
+              </div>
+            `,
+          )
+          .join('');
+        return `
+          <div>
+            <div class="hm-half-months">${monthsHtml}</div>
+            <div class="hm-half-grid" style="grid-template-columns:repeat(${cols}, minmax(0, 1fr))">${colsHtml}</div>
+          </div>
+        `;
+      };
+
+      halvesEl.innerHTML = renderHalf(h1) + renderHalf(h2);
+    }
 
     $('hm-summary').textContent = `${year} 年活跃 ${hm.activeDays || 0} 天`;
     const activeKey = state.overviewDate;
