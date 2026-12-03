@@ -280,10 +280,23 @@ function resetPricing() {
   return next;
 }
 
+function extractRawModelName(obj) {
+  const candidates = [obj?.model, obj?.model_name, obj?.modelId];
+  for (const val of candidates) {
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed && trimmed.toLowerCase() !== 'unknown') return trimmed;
+    }
+  }
+  return '';
+}
+
 function formatModelName(raw) {
-  if (!raw || typeof raw !== 'string') return 'Unknown Model';
-  const parts = raw.trim().split(/[-_]+/).filter(Boolean);
-  if (!parts.length) return raw;
+  if (!raw || typeof raw !== 'string') return '未知模型';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'unknown') return '未知模型';
+  const parts = trimmed.split(/[-_]+/).filter(Boolean);
+  if (!parts.length) return trimmed;
   const qualifiers = new Set(['high', 'low', 'medium', 'fast', 'thinking', 'preview', 'exp']);
   const main = [];
   const tags = [];
@@ -424,6 +437,8 @@ function parseTranscript(appData, convId) {
   const selfLower = convId.toLowerCase();
   const calls = [];
   const subagentIds = new Set();
+  let lastKnownModel = null;
+  let firstKnownModel = null;
   // 记录当前 PLANNER_RESPONSE 派发后待匹配的工具响应队列（每项表示该响应是否属于委派类工具）
   let pendingToolFlags = [];
   // 用于推导单步端到端耗时（流式多工具调用时取最后一条对应 GENERIC 的起始时间戳）
@@ -467,7 +482,13 @@ function parseTranscript(appData, convId) {
       const input = Number(obj.input_tokens) || 0;
       const cache = Number(obj.cache_read_tokens) || 0;
       const output = Number(obj.output_tokens) || 0;
-      const model = typeof obj.model === 'string' && obj.model ? obj.model : 'unknown';
+      const rawModel = extractRawModelName(obj);
+      if (rawModel) {
+        lastKnownModel = rawModel;
+        if (!firstKnownModel) firstKnownModel = rawModel;
+      }
+      // 部分 SYSTEM_MESSAGE 唤醒或分支重试步骤会缺省 model 字段，回退继承同会话最近已知模型
+      const model = rawModel || lastKnownModel || 'unknown';
       const rawTs = typeof obj.created_at === 'string' ? Date.parse(obj.created_at) : NaN;
       const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
       const isDone = !obj.status || obj.status === 'DONE';
@@ -559,6 +580,13 @@ function parseTranscript(appData, convId) {
       } else if (obj.type === 'USER_INPUT') {
         pendingToolFlags = [];
       }
+    }
+  }
+
+  // 若会话开头几条调用缺省 model、后续才出现显式模型名，则向前补全
+  if (firstKnownModel) {
+    for (const c of calls) {
+      if (c.model === 'unknown') c.model = firstKnownModel;
     }
   }
 
