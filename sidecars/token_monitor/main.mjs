@@ -426,23 +426,24 @@ function parseTranscript(appData, convId) {
   const subagentIds = new Set();
   // 记录当前 PLANNER_RESPONSE 派发后待匹配的工具响应队列（每项表示该响应是否属于委派类工具）
   let pendingToolFlags = [];
-  // 用于推导单步端到端耗时
+  // 用于推导单步端到端耗时（流式多工具调用时取最后一条对应 GENERIC 的起始时间戳）
   let pendingDurationCall = null;
-  let pendingDurationHasTools = false;
+  let pendingDurationRemaining = 0;
   let lastRecordCall = null;
 
   const resolvePendingByNextTs = (nextTs) => {
-    if (!pendingDurationCall || pendingDurationCall.durationMs !== null || pendingDurationCall.rawTs === null) {
+    if (!pendingDurationCall || pendingDurationCall.rawTs === null) {
       return;
     }
     if (!Number.isFinite(nextTs)) return;
     const dt = Math.round(nextTs - pendingDurationCall.rawTs);
     if (dt >= MIN_DURATION_MS && dt <= MAX_DURATION_MS) {
       pendingDurationCall.durationMs = dt;
+      pendingDurationCall.fallbackDurationMs = null;
     } else if (
+      pendingDurationCall.durationMs === null &&
       dt >= 0 &&
       dt < MIN_DURATION_MS &&
-      pendingDurationHasTools &&
       pendingDurationCall.output > 0 &&
       pendingDurationCall.output <= 500
     ) {
@@ -473,7 +474,7 @@ function parseTranscript(appData, convId) {
 
       // 不使用下一条 PLANNER_RESPONSE 推导前一条耗时，避免将轮间等待或未记录的工具执行时间计入生成速率
       pendingDurationCall = null;
-      pendingDurationHasTools = false;
+      pendingDurationRemaining = 0;
       lastRecordCall = null;
 
       if (input > 0 || cache > 0 || output > 0) {
@@ -491,8 +492,10 @@ function parseTranscript(appData, convId) {
           tps: null,
         };
         calls.push(callItem);
-        pendingDurationCall = callItem;
-        pendingDurationHasTools = hasTools;
+        if (hasTools) {
+          pendingDurationCall = callItem;
+          pendingDurationRemaining = obj.tool_calls.length;
+        }
         lastRecordCall = isDone ? callItem : null;
       }
       pendingToolFlags = [];
@@ -519,16 +522,19 @@ function parseTranscript(appData, convId) {
       }
     } else {
       lastRecordCall = null;
-      // 仅带工具调用的 PLANNER_RESPONSE 紧随其后的首条 GENERIC 可用于推导端到端生成耗时；
-      // SYSTEM_MESSAGE（如后台打包/子任务完成通知、定时唤醒）与 USER_INPUT 之间可能隔着长任务等待，严禁用于推导
-      if (pendingDurationCall && pendingDurationHasTools && obj.type === 'GENERIC') {
+      // 流式多工具调用时宿主会在首个工具生成完毕后就写入第一条 GENERIC，
+      // 持续消费直到本轮工具对应的全部 GENERIC 结束（最后一条的起始时间即模型生成完毕时刻）
+      if (pendingDurationCall && pendingDurationRemaining > 0 && obj.type === 'GENERIC') {
         const nextTs = typeof obj.created_at === 'string' ? Date.parse(obj.created_at) : NaN;
         resolvePendingByNextTs(nextTs);
+        pendingDurationRemaining -= 1;
+        if (pendingDurationRemaining <= 0) {
+          pendingDurationCall = null;
+          pendingDurationRemaining = 0;
+        }
+      } else if (obj.type === 'USER_INPUT') {
         pendingDurationCall = null;
-        pendingDurationHasTools = false;
-      } else if (obj.type === 'USER_INPUT' || obj.type === 'SYSTEM_MESSAGE') {
-        pendingDurationCall = null;
-        pendingDurationHasTools = false;
+        pendingDurationRemaining = 0;
       }
 
       if (obj.type === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
