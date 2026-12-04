@@ -650,7 +650,7 @@
       const renderHalf = ({ weeks, monthMarks }) => {
         const padded = [...weeks];
         while (padded.length < cols) {
-          padded.push(Array.from({ length: 7 }, () => ({ inRange: false, isFuture: false, rec: null })));
+          padded.push(Array.from({ length: 7 }, () => ({ inRange: false, isFuture: false, isGridPad: true, rec: null })));
         }
         const monthsHtml = monthMarks
           .map((m) => `<span style="left:${((m.weekIdx / cols) * 100).toFixed(2)}%">${m.label}</span>`)
@@ -661,7 +661,11 @@
               <div class="hm-week-col">
                 ${col
                   .map((cell) => {
-                    if (!cell.inRange) return '<span class="hm-cell empty-pad"></span>';
+                    if (!cell.inRange) {
+                      return cell.isGridPad
+                        ? '<span class="hm-cell empty-pad"></span>'
+                        : '<span class="hm-cell out-pad" aria-hidden="true"></span>';
+                    }
                     if (cell.isFuture) return `<span class="hm-cell future-day" title="${esc(cell.key)}"></span>`;
                     const lv = levelByDay.get(cell.key) ?? 0;
                     const isSel = state.overviewDate === cell.key;

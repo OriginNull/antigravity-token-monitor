@@ -79,8 +79,7 @@ html, body {
 }
 
 .shell {
-  max-width: 520px;
-  margin: 0 auto;
+  width: 100%;
   min-height: 100vh;
   display: flex;
   flex-direction: column;
@@ -821,7 +820,6 @@ html, body {
 
 .drawer {
   width: 100%;
-  max-width: 520px;
   max-height: 86vh;
   background: var(--tm-card);
   border-top: 1px solid var(--tm-border);
@@ -1194,6 +1192,12 @@ html, body {
   pointer-events: none;
 }
 
+.hm-cell.out-pad {
+  background: color-mix(in srgb, var(--tm-fg) 2.5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tm-fg) 8%, transparent);
+  pointer-events: none;
+}
+
 .hm-cell.future-day {
   background: var(--tm-sec);
   opacity: 0.38;
@@ -1231,6 +1235,26 @@ html, body {
   height: 9px;
   border-radius: 2px;
   display: inline-block;
+}
+
+/* 宽屏侧边栏 / 独立大窗（>= 820px）下充分利用横向空间：当前对话指标单行排布、全年热力图左右并排 */
+@container (min-width: 820px) {
+  #cur-content .kpi-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .hm-halves {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+}
+
+@media (min-width: 780px) {
+  .pricing-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 /* 中等及窄屏侧边栏（≤ 460px）下，「分模型消耗」头自动转为双行，避免模型名与速率/缓存徽标互相挤压 */
