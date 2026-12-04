@@ -162,7 +162,7 @@
   }
 
   function fmtLimit(n) {
-    const num = Number(n) || 1_000_000;
+    const num = Number(n) || 512_000;
     if (num >= 1_000_000) {
       const m = num / 1_000_000;
       return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
@@ -370,7 +370,7 @@
     $('cur-content').classList.remove('hidden');
 
     const { context, totals, currency, cnyRate } = data;
-    const limit = Math.max(1, context.limit || 1_000_000);
+    const limit = Math.max(1, context.limit || 512_000);
     const cachePctOfCtx = Math.min(100, (context.cache / limit) * 100);
     const inputPctOfCtx = Math.min(100 - cachePctOfCtx, (context.input / limit) * 100);
 
@@ -1002,7 +1002,7 @@
 
   // ---------- Settings Drawer ----------
   function renderPricingCard(m) {
-    const limitK = Math.round((Number(m.contextLimit) || 1_000_000) / 1000);
+    const limitK = Math.round((Number(m.contextLimit) || 512_000) / 1000);
     return `
       <div class="pricing-card" data-model-id="${esc(m.id)}">
         <div class="pricing-card-head">

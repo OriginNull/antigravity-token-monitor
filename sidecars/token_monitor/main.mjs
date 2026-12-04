@@ -45,19 +45,19 @@ const DEFAULT_PRICING = {
   currency: 'USD', // 'USD' | 'CNY'
   cnyRate: 7.25,
   fallback: {
-    contextLimit: 1000000,
+    contextLimit: 512000,
     input: 1.25,
     cache: 0.3125,
     output: 10.0,
   },
   models: {
-    'gemini-4-neon-high': { contextLimit: 1000000, input: 1.25, cache: 0.3125, output: 10.0 },
-    'gemini-4-neon': { contextLimit: 1000000, input: 1.25, cache: 0.3125, output: 10.0 },
-    'gemini-3-pro': { contextLimit: 1000000, input: 1.25, cache: 0.3125, output: 10.0 },
-    'gemini-3-flash': { contextLimit: 1000000, input: 0.15, cache: 0.0375, output: 0.6 },
-    'gemini-2.5-pro': { contextLimit: 1000000, input: 1.25, cache: 0.3125, output: 10.0 },
-    'gemini-2.5-flash': { contextLimit: 1000000, input: 0.15, cache: 0.0375, output: 0.6 },
-    'gemini-2.5-flash-lite': { contextLimit: 1000000, input: 0.075, cache: 0.01875, output: 0.3 },
+    'gemini-4-neon-high': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-4-neon': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-3-pro': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-3-flash': { contextLimit: 512000, input: 0.15, cache: 0.0375, output: 0.6 },
+    'gemini-2.5-pro': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-2.5-flash': { contextLimit: 512000, input: 0.15, cache: 0.0375, output: 0.6 },
+    'gemini-2.5-flash-lite': { contextLimit: 512000, input: 0.075, cache: 0.01875, output: 0.3 },
     'claude-opus-4': { contextLimit: 200000, input: 15.0, cache: 1.5, output: 75.0 },
     'claude-sonnet-4': { contextLimit: 200000, input: 3.0, cache: 0.3, output: 15.0 },
   },
@@ -340,10 +340,10 @@ function ruleForModel(modelId, pricing) {
     if (bestRule) return bestRule;
   }
   if (id.includes('flash-lite') || id.includes('lite')) {
-    return { contextLimit: 1000000, input: 0.075, cache: 0.01875, output: 0.3 };
+    return { contextLimit: 512000, input: 0.075, cache: 0.01875, output: 0.3 };
   }
   if (id.includes('flash')) {
-    return { contextLimit: 1000000, input: 0.15, cache: 0.0375, output: 0.6 };
+    return { contextLimit: 512000, input: 0.15, cache: 0.0375, output: 0.6 };
   }
   if (id.includes('opus')) {
     return { contextLimit: 200000, input: 15.0, cache: 1.5, output: 75.0 };
