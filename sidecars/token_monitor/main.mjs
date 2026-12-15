@@ -81,19 +81,32 @@ function statOf(filePath) {
 }
 
 function findAppDataDirs() {
+  const dirs = [];
+  const seen = new Set();
+  const addIfValid = (candidate) => {
+    if (!candidate || seen.has(candidate)) return;
+    if (existsSync(join(candidate, 'brain'))) {
+      seen.add(candidate);
+      dirs.push(candidate);
+    }
+  };
+
+  let root = join(homedir(), '.gemini');
   const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   if (dataDir) {
     for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
       if (basename(d) !== 'sidecar_data') continue;
       const appData = dirname(d);
-      return existsSync(join(appData, 'brain')) ? [appData] : [];
+      addIfValid(appData);
+      root = dirname(appData);
+      break;
     }
   }
-  const root = join(homedir(), '.gemini');
-  return safeReaddir(root)
-    .sort()
-    .map((name) => join(root, name))
-    .filter((candidate) => existsSync(join(candidate, 'brain')));
+
+  for (const name of safeReaddir(root).sort()) {
+    addIfValid(join(root, name));
+  }
+  return dirs;
 }
 
 function dataFilePath(filename) {
@@ -921,9 +934,9 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
       if (!ID_RE.test(entry)) continue;
       const norm = entry.toLowerCase();
       if (seenConvs.has(norm)) continue;
-      seenConvs.add(norm);
       const st = statOf(transcriptPath(appData, entry));
       if (st.size <= 0) continue;
+      seenConvs.add(norm);
       entries.push({ appData, entry });
       statParts.push(`${norm}:${st.mtime}:${st.size}`);
     }
@@ -1529,6 +1542,7 @@ export {
   buildCurrentSnapshot,
   buildOverviewSnapshot,
   buildPricingResponse,
+  findAppDataDirs,
   loadPricing,
   parseTranscript,
   resetPricing,
