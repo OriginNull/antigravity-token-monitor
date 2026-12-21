@@ -90,7 +90,7 @@
 
 > **注意事项**：
 > - **目录名不可修改**：无论通过 `git clone`、软链接还是下载 ZIP 解压安装，插件文件夹名都**必须保持为 `antigravity-token-monitor`**（不要保留 `-main` 后缀或重命名），否则内置 Skill 的一键唤起链接（`sidecar://antigravity-token-monitor/token_monitor/`）会失效。
-> - **适用客户端**：Sidecar 侧边栏面板适用于 **Antigravity 桌面端 / IDE**；如果你在终端使用 `agy` CLI，可先使用下方[独立运行与本地预览](#独立运行与本地预览)模式在浏览器查看。
+> - **适用客户端**：Sidecar 侧边栏面板适用于 **Antigravity 桌面端 / IDE**，并且现已**自动扫描 `~/.gemini/` 同级目录**（如 `agy` CLI）的会话日志并去重汇总；若仅在终端使用 `agy` CLI，也可使用下方[独立运行与本地预览](#独立运行与本地预览)模式在浏览器查看。
 
 ### 方式一：全局安装（推荐）
 
@@ -160,7 +160,7 @@ ln -s /path/to/antigravity-token-monitor ~/.gemini/config/plugins/antigravity-to
   - `70% ~ 90%`：**占用较高 · 注意精简**
   - `≥ 90%`：**接近上限 · 建议 `/compact`**
 - **输出速度栏**：展示最近一次有效调用的端到端输出速度（`tok/s`，含思考与首字等待）、会话加权均速（自动排除 `< 20` Token 短回复与 `> 120s` 异常挂起样本）以及最近单次耗时。
-- **核心指标卡（2×2）**：
+- **核心指标卡（窄屏 2×2 / 宽屏 `>= 820px` 自动 4 列单行）**：
   - **累计 Token**：当前对话及所有关联子助手的累计 Token 总量与模型调用次数。
   - **估算费用**：按当前单价配置估算的总费用，下方同步展示因 Prompt Cache 节省的金额。
   - **缓存命中率**：计算公式为 `缓存读取 / (新输入 + 缓存读取)`，下方显示缓存命中的 Token 总量。
@@ -174,7 +174,7 @@ ln -s /path/to/antigravity-token-monitor ~/.gemini/config/plugins/antigravity-to
 
 - **统计周期切换**：支持一键切换 `今日`、`7天`、`30天`、`全部`。
 - **汇总卡片**：展示所选周期（或选定单日）的总消耗 Token、对话数、总调用次数、总估算费用与平均缓存命中率。
-- **年度每日活跃热力图（12 个月一屏全览）**：采用上排 1–6 月 + 下排 7–12 月双排等比方格布局，零横向滚动即可一览全年每日用量热度；支持固定宽度 `‹ 年份 ▾ ›` 跨年切换与多年总量对比（支持 10 年以上跨度），悬停任意方格实时查看当日 Token 与费用，点击方格一键下钻筛选当日汇总、分模型消耗与请求流。
+- **年度每日活跃热力图（12 个月一屏全览）**：窄屏采用上排 1–6 月 + 下排 7–12 月双排等比方格布局，宽屏（`>= 820px`）自动切换为左右并排，零横向滚动即可一览全年每日用量热度；支持固定宽度 `‹ 年份 ▾ ›` 跨年切换与多年总量对比（支持 10 年以上跨度），悬停任意方格实时查看当日 Token 与费用，点击方格一键下钻筛选当日汇总、分模型消耗与请求流。
 - **分模型消耗排行**：按总 Token 消耗降序展示各个模型的 Token 数量、估算费用、**加权平均输出速度（`tok/s`）**、**独立缓存命中率（悬停查看命中/总输入及节省金额）**与占比进度条，并在标题右侧汇总周期内缓存共节省金额。
 - **跨会话实时请求**：实时汇总所选周期或指定单日内跨全部对话的逐次请求消耗，自动标注当前对话（`当前` 徽标）、单步输出速度（`tok/s`）、模型名、`In / Cache / Out` 明细与上下文净变化量（`Ctx +/-`）。
 
@@ -186,7 +186,8 @@ ln -s /path/to/antigravity-token-monitor ~/.gemini/config/plugins/antigravity-to
 2. **模型单价与上下文上限**：
    - 自动扫描本机历史对话中实际使用过的模型，置顶展示并标注 **本机已用** 标签。
    - 点击 **展开其他预置模型** 可调整其余内置模型的参数。
-   - 每个模型均可自定义：**上限 (K)**、**输入 (`$/1M`)**、**缓存 (`$/1M`)**、**输出 (`$/1M`)**。
+   - 在 **未知模型兜底规则（Fallback）** 区域可直接修改未匹配模型的默认上下文上限与单价。
+   - 每个模型均可自定义：**上限 (K)**（最低 `1K`）、**输入 (`$/1M`)**、**缓存 (`$/1M`)**、**输出 (`$/1M`)**。
 3. **保存与重置**：点击 **保存设置** 立即生效并持久保存；点击 **恢复默认** 可一键重置为出厂配置。
 
 ---
@@ -234,6 +235,11 @@ http://127.0.0.1:3456
   PORT=8080 node sidecars/token_monitor/main.mjs
   ```
 - **查看指定对话**：可在 URL 中附加查询参数 `?conversationId=<对话UUID>`；未指定时默认自动定位本机最近活跃的对话。
+- **运行单元测试与语法检查**：
+  ```bash
+  npm --prefix sidecars/token_monitor test
+  npm --prefix sidecars/token_monitor run check
+  ```
 
 ---
 
@@ -256,11 +262,14 @@ antigravity-token-monitor/
 ├── sidecars/
 │   └── token_monitor/
 │       ├── sidecar.json                     # Sidecar 启动与辅助侧边栏 UI 注册配置
-│       ├── package.json                     # ESM 模块声明（无外部依赖）
-│       ├── main.mjs                         # Node.js 后端服务（转录日志解析、缓存、定价 API）
+│       ├── package.json                     # ESM 模块声明与测试/检查脚本（无外部依赖）
+│       ├── main.mjs                         # Node.js 后端服务（增量解析、跨目录聚合、缓存、定价 API）
+│       ├── main.test.mjs                    # 零依赖单元测试（node:test）
 │       ├── index.html                       # 监控面板页面结构
 │       ├── styles.css                       # 自适应浅色/深色主题样式
 │       └── app.js                           # 前端轮询、渲染与设置抽屉逻辑
+├── .github/workflows/ci.yml                 # GitHub Actions CI（语法检查、JSON 校验、单测）
+├── CHANGELOG.md                             # 语义化版本变更记录
 ├── LICENSE                                  # Apache-2.0 许可证
 └── README.md                                # 项目说明文档
 ```
@@ -278,7 +287,7 @@ antigravity-token-monitor/
 
 ## 数据来源与隐私说明
 
-- **只读扫描**：插件仅以只读方式解析本地 Antigravity 对话转录日志：
+- **只读多端同步扫描**：插件仅以只读方式解析本地 Antigravity 及 `~/.gemini/` 同级目录（如 `agy` CLI）的对话转录日志，并按会话 UUID 自动去重（跳过空占位文件，避免遮蔽真实日志）：
   ```text
   <appData>/brain/<conversationId>/.system_generated/logs/transcript.jsonl
   ```

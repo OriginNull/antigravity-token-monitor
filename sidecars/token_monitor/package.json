@@ -1,6 +1,10 @@
 {
   "name": "antigravity-token-monitor",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "type": "module",
-  "description": "Minimalist real-time Token monitor sidecar for Antigravity"
+  "description": "Minimalist real-time Token monitor sidecar for Antigravity",
+  "scripts": {
+    "check": "node --check main.mjs && node --check app.js",
+    "test": "node --test"
+  }
 }

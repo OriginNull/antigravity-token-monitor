@@ -7,9 +7,22 @@
  * Persists user-customized model pricing & currency settings in:
  *   <ANTIGRAVITY_EXECUTABLE_DATA_DIR>/pricing.json (or alongside main.mjs standalone)
  */
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, watch, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  watch,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -33,6 +46,12 @@ const MAX_AVG_DURATION_MS = 120_000;
 const MIN_AVG_OUTPUT_TOKENS = 20;
 const MAX_VALID_TPS = 1500;
 const MAX_PRICING_BODY_BYTES = 64 * 1024;
+const MAX_CUSTOM_MODEL_KEYS = 200;
+const MAX_MODEL_KEY_LEN = 128;
+const TIMINGS_FLUSH_DEBOUNCE_MS = 1500;
+const FULL_SCAN_INTERVAL_MS = 8000;
+const ANCHOR_SAMPLE_BYTES = 256;
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const STATIC_FILES = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
@@ -74,9 +93,9 @@ function safeReaddir(dir) {
 function statOf(filePath) {
   try {
     const s = statSync(filePath);
-    return { mtime: s.mtimeMs, size: s.size };
+    return { mtime: s.mtimeMs, size: s.size, ino: s.ino };
   } catch {
-    return { mtime: 0, size: -1 };
+    return { mtime: 0, size: -1, ino: 0 };
   }
 }
 
@@ -150,13 +169,44 @@ function writeFileAtomic(fp, content) {
 // ---------------------------------------------------------------------------
 
 let timingsLoadedPath = null;
+let timingsDirty = false;
+let timingsFlushTimer = null;
+let exitHooksRegistered = false;
 const observedDurations = new Map(); // `${convId}:${step}` -> durationMs
+
+function flushObservedDurations() {
+  if (timingsFlushTimer) {
+    clearTimeout(timingsFlushTimer);
+    timingsFlushTimer = null;
+  }
+  if (!timingsDirty) return;
+  const fp = timingsLoadedPath || timingsFilePath();
+  timingsDirty = false;
+  try {
+    writeFileAtomic(fp, JSON.stringify(Object.fromEntries(observedDurations)) + '\n');
+  } catch {
+    // ignore write failure in read-only env
+  }
+}
+
+function scheduleTimingsFlush() {
+  if (timingsFlushTimer) return;
+  timingsFlushTimer = setTimeout(() => {
+    timingsFlushTimer = null;
+    flushObservedDurations();
+  }, TIMINGS_FLUSH_DEBOUNCE_MS);
+  if (typeof timingsFlushTimer.unref === 'function') timingsFlushTimer.unref();
+}
 
 function ensureTimingsLoaded() {
   const fp = timingsFilePath();
   if (timingsLoadedPath === fp) return;
+  if (timingsDirty && timingsLoadedPath) {
+    flushObservedDurations();
+  }
   timingsLoadedPath = fp;
   observedDurations.clear();
+  timingsDirty = false;
   try {
     if (!existsSync(fp)) return;
     const raw = JSON.parse(readFileSync(fp, 'utf-8'));
@@ -190,11 +240,8 @@ function recordObservedDuration(convId, step, durationMs) {
     const oldest = observedDurations.keys().next().value;
     observedDurations.delete(oldest);
   }
-  try {
-    writeFileAtomic(timingsFilePath(), JSON.stringify(Object.fromEntries(observedDurations)) + '\n');
-  } catch {
-    // ignore write failure in read-only env
-  }
+  timingsDirty = true;
+  scheduleTimingsFlush();
 }
 
 function calcStepTps(output, durationMs) {
@@ -233,6 +280,38 @@ function sanitizeModelRule(rule, base) {
   };
 }
 
+function isSafeModelKey(k) {
+  if (typeof k !== 'string') return false;
+  const trimmed = k.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_MODEL_KEY_LEN && !FORBIDDEN_KEYS.has(k) && !FORBIDDEN_KEYS.has(trimmed);
+}
+
+function parsePricingPayload(data) {
+  let body = data;
+  if (typeof data === 'string') {
+    if (Buffer.byteLength(data, 'utf-8') > MAX_PRICING_BODY_BYTES) {
+      const err = new Error('Payload too large');
+      err.statusCode = 413;
+      throw err;
+    }
+    try {
+      body = data ? JSON.parse(data) : {};
+    } catch (parseErr) {
+      const err = new Error(`Invalid JSON payload: ${parseErr.message}`);
+      err.statusCode = 400;
+      throw err;
+    }
+  } else if (data === null || data === undefined) {
+    body = {};
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    const err = new Error('Pricing payload must be a JSON object');
+    err.statusCode = 400;
+    throw err;
+  }
+  return body;
+}
+
 function loadPricing() {
   const fp = pricingFilePath();
   let saved = null;
@@ -252,10 +331,12 @@ function loadPricing() {
   for (const [k, v] of Object.entries(DEFAULT_PRICING.models)) {
     models[k] = { ...v };
   }
-  if (saved?.models && typeof saved.models === 'object') {
+  if (saved?.models && typeof saved.models === 'object' && !Array.isArray(saved.models)) {
     for (const [k, v] of Object.entries(saved.models)) {
-      if (!k || typeof k !== 'string') continue;
-      models[k] = sanitizeModelRule(v, models[k] || fallback);
+      if (!isSafeModelKey(k)) continue;
+      const exists = Object.prototype.hasOwnProperty.call(models, k);
+      if (!exists && Object.keys(models).length >= MAX_CUSTOM_MODEL_KEYS) continue;
+      models[k] = sanitizeModelRule(v, exists ? models[k] : fallback);
     }
   }
   return { currency, cnyRate, fallback, models };
@@ -271,13 +352,18 @@ function savePricing(payload) {
   const next = {
     currency: payload?.currency === 'CNY' ? 'CNY' : payload?.currency === 'USD' ? 'USD' : current.currency,
     cnyRate: Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : current.cnyRate,
-    fallback: payload?.fallback ? sanitizeModelRule(payload.fallback, current.fallback) : current.fallback,
+    fallback:
+      payload?.fallback && typeof payload.fallback === 'object' && !Array.isArray(payload.fallback)
+        ? sanitizeModelRule(payload.fallback, current.fallback)
+        : current.fallback,
     models: { ...current.models },
   };
-  if (payload?.models && typeof payload.models === 'object') {
+  if (payload?.models && typeof payload.models === 'object' && !Array.isArray(payload.models)) {
     for (const [k, v] of Object.entries(payload.models)) {
-      if (!k || typeof k !== 'string') continue;
-      next.models[k] = sanitizeModelRule(v, next.models[k] || next.fallback);
+      if (!isSafeModelKey(k)) continue;
+      const exists = Object.prototype.hasOwnProperty.call(next.models, k);
+      if (!exists && Object.keys(next.models).length >= MAX_CUSTOM_MODEL_KEYS) continue;
+      next.models[k] = sanitizeModelRule(v, exists ? next.models[k] : next.fallback);
     }
   }
   writeFileAtomic(pricingFilePath(), JSON.stringify(next, null, 2) + '\n');
@@ -392,27 +478,27 @@ function pricingHash(pricing) {
 // Transcript parser with mtime+size LRU cache
 // ---------------------------------------------------------------------------
 
-const transcriptCache = new Map(); // filePath -> { key, parsed }
+const transcriptCache = new Map(); // filePath -> { key, state, parsed }
 const overviewCache = new Map(); // range -> { etag, snapshot }
+let discoveredModelsCache = { etag: '', models: [] };
 
 function transcriptPath(appData, convId) {
   return join(appData, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
-function getCachedTranscript(fp, key) {
+function getCachedTranscriptEntry(fp) {
   const cached = transcriptCache.get(fp);
-  if (!cached || cached.key !== key) return null;
-  // 刷新至 Map 尾部，维护 LRU 顺序
+  if (!cached) return null;
   transcriptCache.delete(fp);
   transcriptCache.set(fp, cached);
-  return cached.parsed;
+  return cached;
 }
 
-function setCachedTranscript(fp, key, parsed) {
+function setCachedTranscript(fp, key, state, parsed) {
   if (transcriptCache.has(fp)) {
     transcriptCache.delete(fp);
   }
-  transcriptCache.set(fp, { key, parsed });
+  transcriptCache.set(fp, { key, state, parsed });
   while (transcriptCache.size > MAX_TRANSCRIPT_CACHE) {
     const oldestKey = transcriptCache.keys().next().value;
     transcriptCache.delete(oldestKey);
@@ -430,53 +516,96 @@ function extractUuids(value, selfLower, targetSet) {
   }
 }
 
-function parseTranscript(appData, convId) {
-  if (!appData || !convId) return null;
-  const fp = transcriptPath(appData, convId);
-  const st = statOf(fp);
-  if (st.size < 0) return null;
-
-  const key = `${st.mtime}:${st.size}`;
-  const cached = getCachedTranscript(fp, key);
-  if (cached) return cached;
-
-  let text = '';
-  try {
-    text = readFileSync(fp, 'utf-8');
-  } catch {
-    return null;
+function resolveConversationLocation(convId, dirs = findAppDataDirs(), preferredAppData = null) {
+  if (!convId || !ID_RE.test(convId)) return null;
+  const ordered = [];
+  const seen = new Set();
+  if (preferredAppData) {
+    seen.add(preferredAppData);
+    ordered.push(preferredAppData);
   }
-
-  const selfLower = convId.toLowerCase();
-  const calls = [];
-  const subagentIds = new Set();
-  let lastKnownModel = null;
-  let firstKnownModel = null;
-  // 记录当前 PLANNER_RESPONSE 派发后待匹配的工具响应队列（每项表示该响应是否属于委派类工具）
-  let pendingToolFlags = [];
-  // 用于推导单步端到端耗时（流式多工具调用时取最后一条对应 GENERIC 的起始时间戳）
-  let pendingDurationCall = null;
-  let pendingDurationRemaining = 0;
-  let lastRecordCall = null;
-
-  const resolvePendingByNextTs = (nextTs) => {
-    if (!pendingDurationCall || pendingDurationCall.rawTs === null) {
-      return;
+  for (const d of dirs) {
+    if (d && !seen.has(d)) {
+      seen.add(d);
+      ordered.push(d);
     }
+  }
+  let firstExisting = null;
+  for (const appData of ordered) {
+    const st = statOf(transcriptPath(appData, convId));
+    if (st.size > 0) {
+      return { appData, convId };
+    }
+    if (st.size >= 0 && !firstExisting) {
+      firstExisting = appData;
+    }
+  }
+  return firstExisting ? { appData: firstExisting, convId } : null;
+}
+
+function createParserState(selfLower) {
+  return {
+    selfLower,
+    rawCalls: [],
+    subagentIds: new Set(),
+    lastKnownModel: null,
+    firstKnownModel: null,
+    // 记录当前 PLANNER_RESPONSE 派发后待匹配的工具响应队列（每项表示该响应是否属于委派类工具）
+    pendingToolFlags: [],
+    // 用于推导单步端到端耗时（流式多工具调用时取最后一条对应 GENERIC 的起始时间戳）
+    pendingDurationCall: null,
+    pendingDurationRemaining: 0,
+    lastRecordCall: null,
+    byteOffset: 0,
+    ino: 0,
+    headSample: Buffer.alloc(0),
+    tailSample: Buffer.alloc(0),
+  };
+}
+
+function cloneParserState(state) {
+  const rawCalls = state.rawCalls.map((c) => ({ ...c }));
+  const remapRef = (ref) => {
+    if (!ref) return null;
+    const idx = state.rawCalls.lastIndexOf(ref);
+    return idx >= 0 ? rawCalls[idx] : null;
+  };
+  return {
+    selfLower: state.selfLower,
+    rawCalls,
+    subagentIds: new Set(state.subagentIds),
+    lastKnownModel: state.lastKnownModel,
+    firstKnownModel: state.firstKnownModel,
+    pendingToolFlags: [...state.pendingToolFlags],
+    pendingDurationCall: remapRef(state.pendingDurationCall),
+    pendingDurationRemaining: state.pendingDurationRemaining,
+    lastRecordCall: remapRef(state.lastRecordCall),
+    byteOffset: state.byteOffset,
+    ino: state.ino,
+    headSample: state.headSample,
+    tailSample: state.tailSample,
+  };
+}
+
+function feedTranscriptLines(state, text, fallbackMtime) {
+  if (!text) return;
+  const resolvePendingByNextTs = (nextTs) => {
+    const target = state.pendingDurationCall;
+    if (!target || target.rawTs === null) return;
     if (!Number.isFinite(nextTs)) return;
-    const dt = Math.round(nextTs - pendingDurationCall.rawTs);
+    const dt = Math.round(nextTs - target.rawTs);
     if (dt >= MIN_DURATION_MS && dt <= MAX_DURATION_MS) {
-      pendingDurationCall.durationMs = dt;
-      pendingDurationCall.fallbackDurationMs = null;
+      target.durationMs = dt;
+      target.fallbackDurationMs = null;
     } else if (
-      pendingDurationCall.durationMs === null &&
+      target.durationMs === null &&
       dt >= 0 &&
       dt < MIN_DURATION_MS &&
-      pendingDurationCall.output > 0 &&
-      pendingDurationCall.output <= 500
+      target.output > 0 &&
+      target.output <= 500
     ) {
       // ISO 时间戳精度为整秒，极快工具调用与下一条 GENERIC 同秒时兜底 1s（不计入均速分母）
-      pendingDurationCall.fallbackDurationMs = 1000;
+      target.fallbackDurationMs = 1000;
     }
   };
 
@@ -497,24 +626,30 @@ function parseTranscript(appData, convId) {
       const output = Number(obj.output_tokens) || 0;
       const rawModel = extractRawModelName(obj);
       if (rawModel) {
-        lastKnownModel = rawModel;
-        if (!firstKnownModel) firstKnownModel = rawModel;
+        state.lastKnownModel = rawModel;
+        if (!state.firstKnownModel) {
+          state.firstKnownModel = rawModel;
+          // 若会话开头几条调用缺省 model、后续才出现显式模型名，则向前补全
+          for (const c of state.rawCalls) {
+            if (c.model === 'unknown') c.model = rawModel;
+          }
+        }
       }
       // 部分 SYSTEM_MESSAGE 唤醒或分支重试步骤会缺省 model 字段，回退继承同会话最近已知模型
-      const model = rawModel || lastKnownModel || 'unknown';
+      const model = rawModel || state.lastKnownModel || 'unknown';
       const rawTs = typeof obj.created_at === 'string' ? Date.parse(obj.created_at) : NaN;
       const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
       const isDone = !obj.status || obj.status === 'DONE';
 
       // 不使用下一条 PLANNER_RESPONSE 推导前一条耗时，避免将轮间等待或未记录的工具执行时间计入生成速率
-      pendingDurationCall = null;
-      pendingDurationRemaining = 0;
-      lastRecordCall = null;
+      state.pendingDurationCall = null;
+      state.pendingDurationRemaining = 0;
+      state.lastRecordCall = null;
 
       if (input > 0 || cache > 0 || output > 0) {
         const callItem = {
           step: Number(obj.step_index) || 0,
-          ts: Number.isFinite(rawTs) ? rawTs : st.mtime,
+          ts: Number.isFinite(rawTs) ? rawTs : fallbackMtime,
           rawTs: Number.isFinite(rawTs) ? rawTs : null,
           model,
           input,
@@ -525,50 +660,50 @@ function parseTranscript(appData, convId) {
           durationEstimated: false,
           tps: null,
         };
-        calls.push(callItem);
+        state.rawCalls.push(callItem);
         if (hasTools) {
-          pendingDurationCall = callItem;
-          pendingDurationRemaining = obj.tool_calls.length;
+          state.pendingDurationCall = callItem;
+          state.pendingDurationRemaining = obj.tool_calls.length;
         }
-        lastRecordCall = isDone ? callItem : null;
+        state.lastRecordCall = isDone ? callItem : null;
       }
-      pendingToolFlags = [];
+      state.pendingToolFlags = [];
       if (hasTools) {
         for (const tc of obj.tool_calls) {
           const name = tc?.name;
           const isDelegation = typeof name === 'string' && DELEGATION_TOOLS.has(name);
-          pendingToolFlags.push(isDelegation);
+          state.pendingToolFlags.push(isDelegation);
           if (!isDelegation) continue;
           // 从 send_message / manage_subagents 等工具入参直接提取关联子会话 ID
           const args = tc?.args;
           if (args && typeof args === 'object') {
             if (name === 'send_message' && typeof args.Recipient === 'string') {
-              extractUuids(args.Recipient, selfLower, subagentIds);
+              extractUuids(args.Recipient, state.selfLower, state.subagentIds);
             } else if (name === 'manage_subagents' && args.ConversationIds !== undefined) {
               extractUuids(
                 typeof args.ConversationIds === 'string' ? args.ConversationIds : JSON.stringify(args.ConversationIds),
-                selfLower,
-                subagentIds,
+                state.selfLower,
+                state.subagentIds,
               );
             }
           }
         }
       }
     } else {
-      lastRecordCall = null;
+      state.lastRecordCall = null;
       // 流式多工具调用时宿主会在首个工具生成完毕后就写入第一条 GENERIC，
       // 持续消费直到本轮工具对应的全部 GENERIC 结束（最后一条的起始时间即模型生成完毕时刻）
-      if (pendingDurationCall && pendingDurationRemaining > 0 && obj.type === 'GENERIC') {
+      if (state.pendingDurationCall && state.pendingDurationRemaining > 0 && obj.type === 'GENERIC') {
         const nextTs = typeof obj.created_at === 'string' ? Date.parse(obj.created_at) : NaN;
         resolvePendingByNextTs(nextTs);
-        pendingDurationRemaining -= 1;
-        if (pendingDurationRemaining <= 0) {
-          pendingDurationCall = null;
-          pendingDurationRemaining = 0;
+        state.pendingDurationRemaining -= 1;
+        if (state.pendingDurationRemaining <= 0) {
+          state.pendingDurationCall = null;
+          state.pendingDurationRemaining = 0;
         }
       } else if (obj.type === 'USER_INPUT') {
-        pendingDurationCall = null;
-        pendingDurationRemaining = 0;
+        state.pendingDurationCall = null;
+        state.pendingDurationRemaining = 0;
       }
 
       if (obj.type === 'SYSTEM_MESSAGE' && typeof obj.content === 'string') {
@@ -576,95 +711,203 @@ function parseTranscript(appData, convId) {
         const senderMatches = obj.content.matchAll(/\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi);
         for (const m of senderMatches) {
           const norm = m[1].toLowerCase();
-          if (norm !== selfLower) subagentIds.add(norm);
+          if (norm !== state.selfLower) state.subagentIds.add(norm);
         }
         if (DELEGATION_RESPONSE_HINT_RE.test(obj.content)) {
           const refMatches = obj.content.matchAll(/(?:conversation:\/\/|conversationId["']?\s*[:=]\s*["']?)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi);
           for (const m of refMatches) {
             const norm = m[1].toLowerCase();
-            if (norm !== selfLower) subagentIds.add(norm);
+            if (norm !== state.selfLower) state.subagentIds.add(norm);
           }
         }
-      } else if (pendingToolFlags.length > 0 && obj.type !== 'USER_INPUT') {
-        const isDelegationResp = pendingToolFlags.shift();
+      } else if (state.pendingToolFlags.length > 0 && obj.type !== 'USER_INPUT') {
+        const isDelegationResp = state.pendingToolFlags.shift();
         if (isDelegationResp && typeof obj.content === 'string' && DELEGATION_RESPONSE_HINT_RE.test(obj.content)) {
-          extractUuids(obj.content, selfLower, subagentIds);
+          extractUuids(obj.content, state.selfLower, state.subagentIds);
         }
       } else if (obj.type === 'USER_INPUT') {
-        pendingToolFlags = [];
+        state.pendingToolFlags = [];
       }
     }
   }
+}
 
-  // 若会话开头几条调用缺省 model、后续才出现显式模型名，则向前补全
-  if (firstKnownModel) {
-    for (const c of calls) {
-      if (c.model === 'unknown') c.model = firstKnownModel;
-    }
+function readExact(fd, length, position) {
+  const buf = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const n = readSync(fd, buf, totalRead, length - totalRead, position + totalRead);
+    if (n <= 0) break;
+    totalRead += n;
   }
+  return totalRead === length ? buf : buf.subarray(0, totalRead);
+}
+
+function verifyAppendAnchor(fd, cachedState) {
+  if (cachedState.byteOffset <= 0) return false;
+  const headLen = cachedState.headSample.length;
+  const tailLen = cachedState.tailSample.length;
+  if (headLen <= 0 || tailLen <= 0 || tailLen > cachedState.byteOffset) return false;
+  const headBuf = readExact(fd, headLen, 0);
+  if (headBuf.length !== headLen || Buffer.compare(headBuf, cachedState.headSample) !== 0) return false;
+  const tailBuf = readExact(fd, tailLen, cachedState.byteOffset - tailLen);
+  if (tailBuf.length !== tailLen || Buffer.compare(tailBuf, cachedState.tailSample) !== 0) return false;
+  return true;
+}
+
+function finalizeTranscript(state, st, key, appData, dirs) {
+  const selfLower = state.selfLower;
+  let lastObservedOverride = null;
 
   // 若文件最后一条有效记录就是 PLANNER_RESPONSE，文件 mtime 即该回复写完落盘的毫秒时间
-  if (lastRecordCall && lastRecordCall.durationMs === null && lastRecordCall.rawTs !== null) {
-    const existingObs = getObservedDuration(selfLower, lastRecordCall.step);
+  if (state.lastRecordCall && state.lastRecordCall.durationMs === null && state.lastRecordCall.rawTs !== null) {
+    const existingObs = getObservedDuration(selfLower, state.lastRecordCall.step);
     if (existingObs !== null) {
-      lastRecordCall.durationMs = existingObs;
+      lastObservedOverride = existingObs;
     } else {
-      const dt = Math.round(st.mtime - lastRecordCall.rawTs);
+      const dt = Math.round(st.mtime - state.lastRecordCall.rawTs);
       if (dt >= MIN_DURATION_MS && dt <= MAX_DURATION_MS) {
-        lastRecordCall.durationMs = dt;
-        recordObservedDuration(selfLower, lastRecordCall.step, dt);
+        lastObservedOverride = dt;
+        recordObservedDuration(selfLower, state.lastRecordCall.step, dt);
       }
     }
   }
 
-  // 优先回填历史上已实时观测到的毫秒级耗时，其次使用推导值或同秒兜底值，最后计算端到端速度
-  for (const c of calls) {
-    const obs = getObservedDuration(selfLower, c.step);
-    if (obs !== null && c.durationMs === null) {
-      c.durationMs = obs;
-    } else if (c.durationMs === null && c.fallbackDurationMs !== null) {
-      c.durationMs = c.fallbackDurationMs;
-      c.durationEstimated = true;
+  // 生成对外只读副本，绝不破坏内部 state.rawCalls 中的 rawTs / fallbackDurationMs 供后续增量解析使用
+  const calls = state.rawCalls.map((c) => {
+    const model = c.model === 'unknown' && state.firstKnownModel ? state.firstKnownModel : c.model;
+    let durationMs = c.durationMs;
+    let durationEstimated = false;
+    if (durationMs === null) {
+      const obs = c === state.lastRecordCall && lastObservedOverride !== null ? lastObservedOverride : getObservedDuration(selfLower, c.step);
+      if (obs !== null) {
+        durationMs = obs;
+      } else if (c.fallbackDurationMs !== null) {
+        durationMs = c.fallbackDurationMs;
+        durationEstimated = true;
+      }
     }
-    c.tps = calcStepTps(c.output, c.durationMs);
-    delete c.rawTs;
-    delete c.fallbackDurationMs;
-  }
+    return {
+      step: c.step,
+      ts: c.ts,
+      model,
+      input: c.input,
+      cache: c.cache,
+      output: c.output,
+      durationMs,
+      durationEstimated,
+      tps: calcStepTps(c.output, durationMs),
+    };
+  });
 
-  // 仅保留磁盘上真实存在 transcript.jsonl 的子会话，避免误关联
+  // 仅保留磁盘上真实存在 transcript.jsonl 的子会话（支持跨同级 appData 目录），避免误关联
+  const lookupDirs = dirs || findAppDataDirs();
   const validSubagents = [];
-  for (const sid of subagentIds) {
-    if (existsSync(transcriptPath(appData, sid))) {
+  for (const sid of state.subagentIds) {
+    if (resolveConversationLocation(sid, lookupDirs, appData)) {
       validSubagents.push(sid);
     }
   }
 
-  const parsed = {
+  return {
     convId: selfLower,
     key,
     mtime: st.mtime,
     calls,
     subagents: validSubagents,
   };
-
-  setCachedTranscript(fp, key, parsed);
-  return parsed;
 }
 
-function locateConversation(convId) {
-  const dirs = findAppDataDirs();
-  if (convId && ID_RE.test(convId)) {
-    for (const appData of dirs) {
-      if (existsSync(transcriptPath(appData, convId))) {
-        return { appData, convId };
+function parseTranscript(appData, convId, dirs = null) {
+  if (!appData || !convId) return null;
+  const fp = transcriptPath(appData, convId);
+  const st = statOf(fp);
+  if (st.size < 0) return null;
+
+  const key = `${st.mtime}:${st.size}`;
+  const cached = getCachedTranscriptEntry(fp);
+  if (cached && cached.key === key) return cached.parsed;
+
+  const selfLower = convId.toLowerCase();
+  let state = null;
+  let workingState = null;
+
+  // 尝试基于字节偏移量与首尾指纹锚点进行增量解析
+  if (cached?.state && cached.state.ino === st.ino && cached.state.byteOffset > 0 && st.size >= cached.state.byteOffset) {
+    let fd = null;
+    try {
+      fd = openSync(fp, 'r');
+      if (verifyAppendAnchor(fd, cached.state)) {
+        state = cached.state;
+        const deltaLen = st.size - state.byteOffset;
+        if (deltaLen > 0) {
+          const deltaBuf = readExact(fd, deltaLen, state.byteOffset);
+          const lastNl = deltaBuf.lastIndexOf(0x0a);
+          if (lastNl >= 0) {
+            const committedBuf = deltaBuf.subarray(0, lastNl + 1);
+            feedTranscriptLines(state, committedBuf.toString('utf-8'), st.mtime);
+            state.byteOffset += lastNl + 1;
+            const headLen = Math.min(state.byteOffset, ANCHOR_SAMPLE_BYTES);
+            const tailLen = Math.min(state.byteOffset, ANCHOR_SAMPLE_BYTES);
+            if (state.headSample.length < headLen) {
+              state.headSample = Buffer.from(readExact(fd, headLen, 0));
+            }
+            state.tailSample = Buffer.from(readExact(fd, tailLen, state.byteOffset - tailLen));
+          }
+          if (lastNl < deltaBuf.length - 1) {
+            const trailing = deltaBuf.subarray(lastNl + 1).toString('utf-8');
+            workingState = cloneParserState(state);
+            feedTranscriptLines(workingState, trailing, st.mtime);
+          }
+        }
+      }
+    } catch {
+      state = null;
+      workingState = null;
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
       }
     }
   }
+
+  // 首次解析或检测到文件截断/替换/锚点不一致时回退到全量解析
+  if (!state) {
+    let fullBuf;
+    try {
+      fullBuf = readFileSync(fp);
+    } catch {
+      return null;
+    }
+    state = createParserState(selfLower);
+    state.ino = st.ino;
+    const lastNl = fullBuf.lastIndexOf(0x0a);
+    if (lastNl >= 0) {
+      const committedBuf = fullBuf.subarray(0, lastNl + 1);
+      feedTranscriptLines(state, committedBuf.toString('utf-8'), st.mtime);
+      state.byteOffset = lastNl + 1;
+      state.headSample = Buffer.from(fullBuf.subarray(0, Math.min(state.byteOffset, ANCHOR_SAMPLE_BYTES)));
+      state.tailSample = Buffer.from(fullBuf.subarray(Math.max(0, state.byteOffset - ANCHOR_SAMPLE_BYTES), state.byteOffset));
+    }
+    if (lastNl < fullBuf.length - 1) {
+      const trailing = fullBuf.subarray(lastNl + 1).toString('utf-8');
+      workingState = cloneParserState(state);
+      feedTranscriptLines(workingState, trailing, st.mtime);
+    }
+  }
+
+  const parsed = finalizeTranscript(workingState || state, st, key, appData, dirs);
+  setCachedTranscript(fp, key, state, parsed);
+  return parsed;
+}
+
+function locateConversation(convId, dirs = findAppDataDirs()) {
+  const resolved = resolveConversationLocation(convId, dirs);
+  if (resolved) return resolved;
   return { appData: dirs[0] || null, convId: convId || '' };
 }
 
-function findLatestConversation() {
-  const dirs = findAppDataDirs();
+function findLatestConversation(dirs = findAppDataDirs()) {
   let best = null;
   for (const appData of dirs) {
     const brainDir = join(appData, 'brain');
@@ -680,11 +923,12 @@ function findLatestConversation() {
 }
 
 function buildCurrentSnapshot(requestedConvId, pricing) {
-  let { appData, convId } = locateConversation(requestedConvId);
+  const dirs = findAppDataDirs();
+  let { appData, convId } = locateConversation(requestedConvId, dirs);
   let fallbackUsed = false;
 
-  if ((!appData || !convId || !existsSync(transcriptPath(appData, convId))) && !requestedConvId) {
-    const latest = findLatestConversation();
+  if ((!appData || !convId || statOf(transcriptPath(appData, convId)).size <= 0) && !requestedConvId) {
+    const latest = findLatestConversation(dirs);
     if (latest) {
       appData = latest.appData;
       convId = latest.convId;
@@ -698,12 +942,12 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
     return { found: false, conversationId: requestedConvId || null, etag: `empty:${pHash}` };
   }
 
-  const main = parseTranscript(appData, convId);
+  const main = parseTranscript(appData, convId, dirs);
   if (!main) {
     return { found: false, conversationId: convId, etag: `missing:${convId.toLowerCase()}:${pHash}` };
   }
 
-  // Gather transitive subagents safely (case-insensitive dedupe)
+  // Gather transitive subagents safely across sibling appData dirs (case-insensitive dedupe)
   const visited = new Set([convId.toLowerCase()]);
   const queue = [...main.subagents];
   const subParsed = [];
@@ -712,7 +956,9 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
     const sid = typeof rawSid === 'string' ? rawSid.toLowerCase() : '';
     if (!sid || visited.has(sid)) continue;
     visited.add(sid);
-    const sp = parseTranscript(appData, sid);
+    const subLoc = resolveConversationLocation(sid, dirs, appData);
+    if (!subLoc) continue;
+    const sp = parseTranscript(subLoc.appData, sid, dirs);
     if (!sp) continue;
     subParsed.push(sp);
     for (const nextId of sp.subagents) {
@@ -974,7 +1220,7 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
   const sortRecent = (a, b) => b.ts - a.ts || b.step - a.step || b.seq - a.seq;
 
   for (const { appData, entry } of entries) {
-    const tr = parseTranscript(appData, entry);
+    const tr = parseTranscript(appData, entry, dirs);
     if (!tr || !tr.calls.length) continue;
 
     let convMatched = false;
@@ -1175,18 +1421,56 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
   return snapshot;
 }
 
+function collectDiscoveredModels() {
+  const dirs = findAppDataDirs();
+  const entries = [];
+  const seenConvs = new Set();
+  const statParts = [];
+  for (const appData of dirs) {
+    const brainDir = join(appData, 'brain');
+    for (const entry of safeReaddir(brainDir)) {
+      if (!ID_RE.test(entry)) continue;
+      const norm = entry.toLowerCase();
+      if (seenConvs.has(norm)) continue;
+      const st = statOf(transcriptPath(appData, entry));
+      if (st.size <= 0) continue;
+      seenConvs.add(norm);
+      entries.push({ appData, entry });
+      statParts.push(`${norm}:${st.mtime}:${st.size}`);
+    }
+  }
+  statParts.sort();
+  const statSig = shortHash(statParts.join(','));
+  if (discoveredModelsCache.etag === statSig) {
+    return discoveredModelsCache.models;
+  }
+
+  const models = new Set();
+  for (const { appData, entry } of entries) {
+    const tr = parseTranscript(appData, entry, dirs);
+    if (!tr || !tr.calls.length) continue;
+    for (const c of tr.calls) {
+      if (c.model && c.model !== 'unknown') models.add(c.model);
+    }
+  }
+  const sorted = [...models].sort();
+  discoveredModelsCache = { etag: statSig, models: sorted };
+  return sorted;
+}
+
 function buildPricingResponse() {
   const pricing = loadPricing();
-  // Also include every model seen in local transcripts so the user can edit their prices directly
-  const overview = buildOverviewSnapshot('all', pricing);
-  const allModelIds = new Set([...Object.keys(pricing.models), ...overview.discoveredModels]);
+  // Also include every model seen in local transcripts using lightweight stat-cached discovery
+  const discoveredModels = collectDiscoveredModels();
+  const discoveredSet = new Set(discoveredModels);
+  const allModelIds = new Set([...Object.keys(pricing.models), ...discoveredModels]);
   const modelList = [...allModelIds]
     .filter((id) => id && id !== 'unknown')
     .sort()
     .map((id) => ({
       id,
       display: formatModelName(id),
-      usedLocally: overview.discoveredModels.includes(id),
+      usedLocally: discoveredSet.has(id),
       ...ruleForModel(id, pricing),
     }));
 
@@ -1199,7 +1483,7 @@ function buildPricingResponse() {
 }
 
 // ---------------------------------------------------------------------------
-// Background timing watcher (fs.watch + 1s fallback captures live mtime at 0ms lag)
+// Background timing watcher (brain dir watch + tracked active set + fs.watch)
 // ---------------------------------------------------------------------------
 
 const WATCH_INTERVAL_MS = 1000;
@@ -1208,6 +1492,31 @@ const WATCHER_IDLE_MS = 300_000;
 const MAX_FILE_WATCHERS = 8;
 const lastWatchedStats = new Map(); // filePath -> `${mtime}:${size}`
 const activeFileWatchers = new Map(); // filePath -> { watcher, lastActiveMs }
+const trackedActiveConvs = new Map(); // filePath -> { appData, entry, lastActiveMs }
+const brainDirWatchers = new Map(); // brainDir -> watcher
+let lastFullScanAt = 0;
+let forceFullScan = true;
+
+function ensureBrainDirWatcher(appData) {
+  const brainDir = join(appData, 'brain');
+  if (brainDirWatchers.has(brainDir)) return;
+  try {
+    const watcher = watch(brainDir, { persistent: false }, (_eventType, filename) => {
+      forceFullScan = true;
+      if (typeof filename === 'string' && ID_RE.test(filename)) {
+        const fp = transcriptPath(appData, filename);
+        trackedActiveConvs.set(fp, { appData, entry: filename, lastActiveMs: Date.now() });
+      }
+    });
+    watcher.on('error', () => {
+      try { watcher.close(); } catch {}
+      brainDirWatchers.delete(brainDir);
+    });
+    brainDirWatchers.set(brainDir, watcher);
+  } catch {
+    // fs.watch 不可用时自动依赖周期全量扫描兜底
+  }
+}
 
 function ensureFileWatcher(appData, entry, fp, now) {
   const existing = activeFileWatchers.get(fp);
@@ -1275,24 +1584,63 @@ function ensureFileWatcher(appData, entry, fp, now) {
 function sampleActiveTranscripts() {
   const now = Date.now();
   const dirs = findAppDataDirs();
+  const activeBrainDirs = new Set();
   for (const appData of dirs) {
-    const brainDir = join(appData, 'brain');
-    for (const entry of safeReaddir(brainDir)) {
-      if (!ID_RE.test(entry)) continue;
-      const fp = transcriptPath(appData, entry);
+    activeBrainDirs.add(join(appData, 'brain'));
+    ensureBrainDirWatcher(appData);
+  }
+  for (const [brainDir, watcher] of brainDirWatchers) {
+    if (!activeBrainDirs.has(brainDir)) {
+      try { watcher.close(); } catch {}
+      brainDirWatchers.delete(brainDir);
+    }
+  }
+
+  const doFullScan = forceFullScan || now - lastFullScanAt >= FULL_SCAN_INTERVAL_MS;
+  if (doFullScan) {
+    forceFullScan = false;
+    lastFullScanAt = now;
+    for (const appData of dirs) {
+      const brainDir = join(appData, 'brain');
+      for (const entry of safeReaddir(brainDir)) {
+        if (!ID_RE.test(entry)) continue;
+        const fp = transcriptPath(appData, entry);
+        const st = statOf(fp);
+        if (st.size <= 0 || now - st.mtime > ACTIVE_WINDOW_MS) continue;
+        trackedActiveConvs.set(fp, { appData, entry, lastActiveMs: now });
+        ensureFileWatcher(appData, entry, fp, now);
+        const sig = `${st.mtime}:${st.size}`;
+        if (lastWatchedStats.get(fp) === sig) continue;
+        lastWatchedStats.set(fp, sig);
+        parseTranscript(appData, entry, dirs);
+      }
+    }
+  } else {
+    for (const [fp, info] of trackedActiveConvs) {
       const st = statOf(fp);
-      if (st.size <= 0 || now - st.mtime > ACTIVE_WINDOW_MS) continue;
-      ensureFileWatcher(appData, entry, fp, now);
+      if (st.size <= 0 || now - st.mtime > WATCHER_IDLE_MS) {
+        trackedActiveConvs.delete(fp);
+        continue;
+      }
+      if (now - st.mtime > ACTIVE_WINDOW_MS) continue;
+      info.lastActiveMs = now;
+      ensureFileWatcher(info.appData, info.entry, fp, now);
       const sig = `${st.mtime}:${st.size}`;
       if (lastWatchedStats.get(fp) === sig) continue;
       lastWatchedStats.set(fp, sig);
-      parseTranscript(appData, entry);
+      parseTranscript(info.appData, info.entry, dirs);
     }
   }
+
   for (const [fp, info] of activeFileWatchers) {
     if (now - info.lastActiveMs > WATCHER_IDLE_MS) {
       try { info.watcher.close(); } catch {}
       activeFileWatchers.delete(fp);
+    }
+  }
+  for (const [fp, info] of trackedActiveConvs) {
+    if (now - info.lastActiveMs > WATCHER_IDLE_MS) {
+      trackedActiveConvs.delete(fp);
     }
   }
   if (lastWatchedStats.size > MAX_TRANSCRIPT_CACHE) {
@@ -1345,10 +1693,11 @@ function startSelfReloadWatcher() {
   if (initialSt.size <= 0) return;
   const initialSig = `${initialSt.mtime}:${initialSt.size}`;
   let pendingTimer = null;
+  let checking = false;
   let restarting = false;
 
   const scheduleCheck = () => {
-    if (restarting) return;
+    if (restarting || checking) return;
     const st = statOf(__selfFile);
     if (st.size <= 0) return;
     const sig = `${st.mtime}:${st.size}`;
@@ -1356,18 +1705,19 @@ function startSelfReloadWatcher() {
     if (pendingTimer) clearTimeout(pendingTimer);
     pendingTimer = setTimeout(() => {
       pendingTimer = null;
-      if (restarting) return;
+      if (restarting || checking) return;
       const latest = statOf(__selfFile);
       if (latest.size <= 0 || `${latest.mtime}:${latest.size}` === initialSig) return;
-      try {
-        // 仅在语法完全合法时触发自重启，避免编辑中途语法错导致重启循环
-        execFileSync(process.execPath, ['--check', __selfFile], { stdio: 'ignore', timeout: 5000 });
-      } catch {
-        return;
-      }
-      restarting = true;
-      console.log('[antigravity-token-monitor] main.mjs updated on disk, exiting for auto-restart...');
-      process.exit(0);
+      checking = true;
+      // 异步执行语法校验，避免阻塞事件循环；仅在语法合法时触发自重启
+      execFile(process.execPath, ['--check', __selfFile], { timeout: 5000 }, (err) => {
+        checking = false;
+        if (err || restarting) return;
+        restarting = true;
+        flushObservedDurations();
+        console.log('[antigravity-token-monitor] main.mjs updated on disk, exiting for auto-restart...');
+        process.exit(0);
+      });
     }, 600);
     if (typeof pendingTimer.unref === 'function') pendingTimer.unref();
   };
@@ -1393,6 +1743,18 @@ function startSelfReloadWatcher() {
 // ---------------------------------------------------------------------------
 
 async function start() {
+  if (!exitHooksRegistered) {
+    exitHooksRegistered = true;
+    process.once('beforeExit', flushObservedDurations);
+    process.once('SIGINT', () => {
+      flushObservedDurations();
+      process.exit(0);
+    });
+    process.once('SIGTERM', () => {
+      flushObservedDurations();
+      process.exit(0);
+    });
+  }
   startTimingWatcher();
   let sdk = null;
   try {
@@ -1406,10 +1768,29 @@ async function start() {
     const { SidecarApp, Response } = sdk;
     const app = new SidecarApp();
 
-    app.page('/', () => renderIndexHtml());
+    app.page('/', () => {
+      try {
+        return renderIndexHtml();
+      } catch (err) {
+        return `<!DOCTYPE html><html lang="zh-CN"><body><pre>Failed to load UI: ${String(err?.message || err)}</pre></body></html>`;
+      }
+    });
 
     for (const [route, [file, contentType]] of Object.entries(STATIC_FILES)) {
-      app.api(route, () => new Response(readFileSync(join(__dirname, file), 'utf-8'), { contentType }), 'GET');
+      app.api(
+        route,
+        () => {
+          try {
+            return new Response(readFileSync(join(__dirname, file), 'utf-8'), { contentType });
+          } catch (err) {
+            return new Response(`/* Failed to read ${file}: ${String(err?.message || err)} */\n`, {
+              contentType: 'text/plain; charset=utf-8',
+              status: 500,
+            });
+          }
+        },
+        'GET',
+      );
     }
 
     app.api(
@@ -1445,13 +1826,17 @@ async function start() {
     app.api(
       '/api/pricing',
       (data) => {
-        const body = typeof data === 'string' ? JSON.parse(data) : data || {};
-        if (body?.reset === true) {
-          resetPricing();
-        } else {
-          savePricing(body);
+        try {
+          const body = parsePricingPayload(data);
+          if (body.reset === true) {
+            resetPricing();
+          } else {
+            savePricing(body);
+          }
+          return buildPricingResponse();
+        } catch (err) {
+          return { error: String(err?.message || err) };
         }
-        return buildPricingResponse();
       },
       'POST',
     );
@@ -1464,73 +1849,90 @@ async function start() {
   // Standalone Node HTTP fallback for local preview / testing
   const port = Number(process.env.PORT || process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || 3456);
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
     const send = (status, body, contentType = 'application/json; charset=utf-8') => {
+      if (res.headersSent) return;
       res.writeHead(status, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
       res.end(typeof body === 'string' ? body : JSON.stringify(body));
     };
 
-    if (req.method === 'GET' && url.pathname === '/') {
-      return send(200, renderIndexHtml(), 'text/html; charset=utf-8');
-    }
-    if (req.method === 'GET' && url.pathname === '/preload.js') {
-      return send(200, '/* standalone stub */\n', 'application/javascript; charset=utf-8');
-    }
-    if (req.method === 'GET' && STATIC_FILES[url.pathname]) {
-      const [file, type] = STATIC_FILES[url.pathname];
-      return send(200, readFileSync(join(__dirname, file), 'utf-8'), type);
-    }
-    if (req.method === 'GET' && url.pathname === '/api/current') {
-      const pricing = loadPricing();
-      const conv = url.searchParams.get('conversationId') || '';
-      const snap = buildCurrentSnapshot(conv, pricing);
-      if (url.searchParams.get('etag') && url.searchParams.get('etag') === snap.etag) {
-        return send(200, attachAssetVer({ unchanged: true, etag: snap.etag }));
+    try {
+      const url = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+
+      if (req.method === 'GET' && url.pathname === '/') {
+        return send(200, renderIndexHtml(), 'text/html; charset=utf-8');
       }
-      return send(200, attachAssetVer(snap));
-    }
-    if (req.method === 'GET' && url.pathname === '/api/overview') {
-      const pricing = loadPricing();
-      const range = url.searchParams.get('range') || 'today';
-      const etag = url.searchParams.get('etag') || '';
-      const year = url.searchParams.get('year') || '';
-      const date = url.searchParams.get('date') || '';
-      return send(200, attachAssetVer(buildOverviewSnapshot(range, pricing, etag, { year, date })));
-    }
-    if (req.method === 'GET' && url.pathname === '/api/pricing') {
-      return send(200, buildPricingResponse());
-    }
-    if (req.method === 'POST' && url.pathname === '/api/pricing') {
-      let raw = '';
-      let rawBytes = 0;
-      let tooLarge = false;
-      req.on('data', (chunk) => {
-        rawBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk));
-        if (rawBytes > MAX_PRICING_BODY_BYTES) {
-          tooLarge = true;
-          send(413, { error: 'Payload too large' });
-          req.destroy();
-          return;
+      if (req.method === 'GET' && url.pathname === '/preload.js') {
+        return send(200, '/* standalone stub */\n', 'application/javascript; charset=utf-8');
+      }
+      if (req.method === 'GET' && STATIC_FILES[url.pathname]) {
+        const [file, type] = STATIC_FILES[url.pathname];
+        return send(200, readFileSync(join(__dirname, file), 'utf-8'), type);
+      }
+      if (req.method === 'GET' && url.pathname === '/api/current') {
+        const pricing = loadPricing();
+        const conv = url.searchParams.get('conversationId') || '';
+        const snap = buildCurrentSnapshot(conv, pricing);
+        if (url.searchParams.get('etag') && url.searchParams.get('etag') === snap.etag) {
+          return send(200, attachAssetVer({ unchanged: true, etag: snap.etag }));
         }
-        raw += chunk;
-      });
-      req.on('end', () => {
-        if (tooLarge) return;
-        try {
-          const body = raw ? JSON.parse(raw) : {};
-          if (body?.reset === true) {
-            resetPricing();
-          } else {
-            savePricing(body);
+        return send(200, attachAssetVer(snap));
+      }
+      if (req.method === 'GET' && url.pathname === '/api/overview') {
+        const pricing = loadPricing();
+        const range = url.searchParams.get('range') || 'today';
+        const etag = url.searchParams.get('etag') || '';
+        const year = url.searchParams.get('year') || '';
+        const date = url.searchParams.get('date') || '';
+        return send(200, attachAssetVer(buildOverviewSnapshot(range, pricing, etag, { year, date })));
+      }
+      if (req.method === 'GET' && url.pathname === '/api/pricing') {
+        return send(200, buildPricingResponse());
+      }
+      if (req.method === 'POST' && url.pathname === '/api/pricing') {
+        let raw = '';
+        let rawBytes = 0;
+        let tooLarge = false;
+        req.on('data', (chunk) => {
+          rawBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk));
+          if (rawBytes > MAX_PRICING_BODY_BYTES) {
+            tooLarge = true;
+            send(413, { error: 'Payload too large' });
+            req.destroy();
+            return;
           }
-          send(200, buildPricingResponse());
-        } catch (err) {
-          send(400, { error: String(err) });
-        }
-      });
-      return;
+          raw += chunk;
+        });
+        req.on('end', () => {
+          if (tooLarge) return;
+          try {
+            const body = parsePricingPayload(raw);
+            if (body.reset === true) {
+              resetPricing();
+            } else {
+              savePricing(body);
+            }
+            send(200, buildPricingResponse());
+          } catch (err) {
+            send(err?.statusCode || 400, { error: String(err?.message || err) });
+          }
+        });
+        return;
+      }
+      send(404, { error: 'Not found' });
+    } catch (err) {
+      send(500, { error: String(err?.message || err) });
     }
-    send(404, { error: 'Not found' });
+  });
+
+  server.on('error', (err) => {
+    if (err?.code === 'EADDRINUSE') {
+      console.error(
+        `[antigravity-token-monitor] 端口 ${port} 已被占用，请通过 PORT=<新端口> node sidecars/token_monitor/main.mjs 指定其他端口。`,
+      );
+    } else {
+      console.error(`[antigravity-token-monitor] 独立 HTTP 服务启动失败: ${String(err?.message || err)}`);
+    }
+    process.exitCode = 1;
   });
 
   server.listen(port, '127.0.0.1', () => {
@@ -1543,9 +1945,14 @@ export {
   buildOverviewSnapshot,
   buildPricingResponse,
   findAppDataDirs,
+  flushObservedDurations,
   loadPricing,
+  locateConversation,
+  parsePricingPayload,
   parseTranscript,
+  recordObservedDuration,
   resetPricing,
+  ruleForModel,
   savePricing,
   start,
 };

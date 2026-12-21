@@ -7,6 +7,7 @@
     tab: 'current', // 'current' | 'overview'
     range: 'today', // 'today' | '7d' | '30d' | 'all'
     overviewYear: new Date().getFullYear(),
+    overviewYearUserSelected: false,
     overviewDate: null, // 'YYYY-MM-DD' | null
     yearMenuOpen: false,
     callFilter: 'all', // 'all' | 'main'
@@ -63,18 +64,30 @@
     return lum < 0.5 ? 'dark' : 'light';
   }
 
+  let lastHostBgVar = null;
+  let lastProbedTheme = null;
+  let syncSchemeTimer = null;
+
   function resolveTheme() {
     const root = document.documentElement;
-    // 1. 优先依据宿主注入的 --background 计算真实明暗
+    // 1. 优先依据宿主注入的 --background 计算真实明暗（变量未变时复用缓存避免频繁 DOM 探针）
     const hostBgVar = getComputedStyle(root).getPropertyValue('--background').trim();
     if (hostBgVar) {
+      if (hostBgVar === lastHostBgVar && lastProbedTheme) {
+        return lastProbedTheme;
+      }
       const probe = document.createElement('span');
       probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background)';
       root.appendChild(probe);
       const computed = getComputedStyle(probe).color;
       probe.remove();
       const detected = detectThemeFromColor(computed);
+      lastHostBgVar = hostBgVar;
+      lastProbedTheme = detected;
       if (detected) return detected;
+    } else {
+      lastHostBgVar = '';
+      lastProbedTheme = null;
     }
     // 2. 其次检查宿主注入的 class 标记
     if (root.classList.contains('dark')) return 'dark';
@@ -90,29 +103,44 @@
     }
   }
 
+  function scheduleSyncScheme() {
+    if (syncSchemeTimer !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      syncSchemeTimer = requestAnimationFrame(() => {
+        syncSchemeTimer = null;
+        syncScheme();
+      });
+    } else {
+      syncSchemeTimer = setTimeout(() => {
+        syncSchemeTimer = null;
+        syncScheme();
+      }, 16);
+    }
+  }
+
   syncScheme();
   // 监听宿主通过行内 style / class / <head> 样式表 / themechange / 系统深浅模式触发的任意主题切换
-  new MutationObserver(syncScheme).observe(document.documentElement, {
+  new MutationObserver(scheduleSyncScheme).observe(document.documentElement, {
     attributes: true,
     attributeFilter: ['style', 'class', 'data-color-scheme'],
   });
   if (document.head) {
-    new MutationObserver(syncScheme).observe(document.head, {
+    new MutationObserver(scheduleSyncScheme).observe(document.head, {
       childList: true,
       subtree: true,
       characterData: true,
     });
   }
-  window.addEventListener('themechange', syncScheme);
-  window.addEventListener('focus', syncScheme);
+  window.addEventListener('themechange', scheduleSyncScheme);
+  window.addEventListener('focus', scheduleSyncScheme);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) syncScheme();
+    if (!document.hidden) scheduleSyncScheme();
   });
   if (darkMedia) {
     if (typeof darkMedia.addEventListener === 'function') {
-      darkMedia.addEventListener('change', syncScheme);
+      darkMedia.addEventListener('change', scheduleSyncScheme);
     } else if (typeof darkMedia.addListener === 'function') {
-      darkMedia.addListener(syncScheme);
+      darkMedia.addListener(scheduleSyncScheme);
     }
   }
 
@@ -563,6 +591,7 @@
           state.yearMenuOpen = false;
           if (picked && picked !== state.overviewYear) {
             state.overviewYear = picked;
+            state.overviewYearUserSelected = picked !== new Date().getFullYear();
             state.overviewDate = null;
             state.overviewEtag = '';
             syncRangeButtons();
@@ -871,6 +900,13 @@
     const now = Date.now();
     if (!force && (state.pollingOverview || now - state.lastOverviewPollAt < OVERVIEW_POLL_MS)) return;
 
+    const realYear = new Date().getFullYear();
+    if (!state.overviewYearUserSelected && state.overviewYear !== realYear) {
+      state.overviewYear = realYear;
+      state.overviewDate = null;
+      state.overviewEtag = '';
+    }
+
     const targetRange = state.range;
     const targetYear = state.overviewYear;
     const targetDate = state.overviewDate;
@@ -967,6 +1003,7 @@
     const idx = years.findIndex((y) => y.year === state.overviewYear);
     if (idx > 0) {
       state.overviewYear = years[idx - 1].year;
+      state.overviewYearUserSelected = state.overviewYear !== new Date().getFullYear();
       state.overviewDate = null;
       state.yearMenuOpen = false;
       state.overviewEtag = '';
@@ -981,6 +1018,7 @@
     const idx = years.findIndex((y) => y.year === state.overviewYear);
     if (idx >= 0 && idx < years.length - 1) {
       state.overviewYear = years[idx + 1].year;
+      state.overviewYearUserSelected = state.overviewYear !== new Date().getFullYear();
       state.overviewDate = null;
       state.yearMenuOpen = false;
       state.overviewEtag = '';
@@ -1005,18 +1043,26 @@
   });
 
   // ---------- Settings Drawer ----------
-  function renderPricingCard(m) {
+  function renderPricingCard(m, opts = {}) {
+    const isFallback = opts.isFallback === true;
     const limitK = Math.round((Number(m.contextLimit) || 512_000) / 1000);
+    const attr = isFallback ? 'data-fallback="true"' : `data-model-id="${esc(m.id)}"`;
+    const title = isFallback ? '其他未知模型（Fallback）' : esc(m.display);
+    const badge = isFallback
+      ? '<span class="badge-local">默认回退</span>'
+      : m.usedLocally
+        ? '<span class="badge-local">本机已用</span>'
+        : '';
     return `
-      <div class="pricing-card" data-model-id="${esc(m.id)}">
+      <div class="pricing-card" ${attr}>
         <div class="pricing-card-head">
-          <span class="pricing-model-name">${esc(m.display)}</span>
-          ${m.usedLocally ? '<span class="badge-local">本机已用</span>' : ''}
+          <span class="pricing-model-name">${title}</span>
+          ${badge}
         </div>
         <div class="pricing-inputs">
           <div class="field">
             <label>上限 (K)</label>
-            <input type="number" step="10" min="8" class="num-input" data-field="contextLimitK" value="${limitK}">
+            <input type="number" step="10" min="1" class="num-input" data-field="contextLimitK" value="${limitK}">
           </div>
           <div class="field">
             <label>输入 $/1M</label>
@@ -1052,9 +1098,12 @@
     const primaryList = used.length ? used : cfg.modelList.slice(0, 4);
     const secondaryList = used.length ? others : cfg.modelList.slice(4);
 
-    $('pricing-models').innerHTML = primaryList.map(renderPricingCard).join('');
-    $('pricing-models-other').innerHTML = secondaryList.map(renderPricingCard).join('');
+    $('pricing-models').innerHTML = primaryList.map((m) => renderPricingCard(m)).join('');
+    $('pricing-models-other').innerHTML = secondaryList.map((m) => renderPricingCard(m)).join('');
     $('other-models-wrap').classList.toggle('hidden', secondaryList.length === 0);
+    if ($('pricing-fallback') && cfg.fallback) {
+      $('pricing-fallback').innerHTML = renderPricingCard(cfg.fallback, { isFallback: true });
+    }
   }
 
   async function openSettings() {
@@ -1113,9 +1162,7 @@
   $('cur-cny').addEventListener('click', () => applyCurrencyButtons('CNY'));
 
   $('btn-save-pricing').addEventListener('click', async () => {
-    const models = {};
-    document.querySelectorAll('.pricing-card[data-model-id]').forEach((card) => {
-      const id = card.dataset.modelId;
+    const readCardRule = (card) => {
       const getVal = (field) => {
         const raw = card.querySelector(`[data-field="${field}"]`)?.value?.trim() ?? '';
         if (raw === '') return undefined;
@@ -1123,19 +1170,28 @@
         return Number.isFinite(n) ? n : undefined;
       };
       const limitK = getVal('contextLimitK');
-      models[id] = {
+      return {
         contextLimit: limitK !== undefined && limitK >= 1 ? Math.round(limitK * 1000) : undefined,
         input: getVal('input'),
         cache: getVal('cache'),
         output: getVal('output'),
       };
+    };
+
+    const models = {};
+    document.querySelectorAll('.pricing-card[data-model-id]').forEach((card) => {
+      models[card.dataset.modelId] = readCardRule(card);
     });
+
+    const fallbackCard = document.querySelector('.pricing-card[data-fallback="true"]');
+    const fallback = fallbackCard ? readCardRule(fallbackCard) : undefined;
 
     const rawRate = $('rate-input').value.trim();
     const rateVal = rawRate === '' ? undefined : Number(rawRate);
     const payload = {
       currency: state.currencyDraft,
       cnyRate: Number.isFinite(rateVal) && rateVal > 0 ? rateVal : undefined,
+      fallback,
       models,
     };
 
@@ -1145,6 +1201,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
+      if (!updated || updated.error) throw new Error(updated?.error || 'Save failed');
       renderPricingDrawer(updated);
       state.etag = '';
       state.overviewEtag = '';
@@ -1162,6 +1219,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reset: true }),
       });
+      if (!updated || updated.error) throw new Error(updated?.error || 'Reset failed');
       renderPricingDrawer(updated);
       state.etag = '';
       state.overviewEtag = '';

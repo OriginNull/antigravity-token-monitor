@@ -14,6 +14,11 @@
   --tm-c-cache: var(--chart-2, #10b981);
   --tm-c-input: var(--chart-1, #3b82f6);
   --tm-c-output: var(--chart-3, #f59e0b);
+  --tm-hm-1: #ccebd7;
+  --tm-hm-2: #86d5a3;
+  --tm-hm-3: #40bc70;
+  --tm-hm-out-bg: rgba(29, 31, 33, 0.03);
+  --tm-hm-out-bd: rgba(29, 31, 33, 0.08);
   --tm-font: var(--font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif);
   --tm-mono: var(--editor-font-family, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
 }
@@ -33,6 +38,11 @@
   --tm-c-cache: var(--chart-2, #34d399);
   --tm-c-input: var(--chart-1, #60a5fa);
   --tm-c-output: var(--chart-3, #fbbf24);
+  --tm-hm-1: #2c443c;
+  --tm-hm-2: #356c50;
+  --tm-hm-3: #40a367;
+  --tm-hm-out-bg: rgba(230, 234, 240, 0.04);
+  --tm-hm-out-bd: rgba(230, 234, 240, 0.1);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -51,6 +61,11 @@
     --tm-c-cache: var(--chart-2, #34d399);
     --tm-c-input: var(--chart-1, #60a5fa);
     --tm-c-output: var(--chart-3, #fbbf24);
+    --tm-hm-1: #2c443c;
+    --tm-hm-2: #356c50;
+    --tm-hm-3: #40a367;
+    --tm-hm-out-bg: rgba(230, 234, 240, 0.04);
+    --tm-hm-out-bd: rgba(230, 234, 240, 0.1);
   }
 }
 
@@ -1193,7 +1208,9 @@ html, body {
 }
 
 .hm-cell.out-pad {
+  background: var(--tm-hm-out-bg);
   background: color-mix(in srgb, var(--tm-fg) 2.5%, transparent);
+  box-shadow: inset 0 0 0 1px var(--tm-hm-out-bd);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tm-fg) 8%, transparent);
   pointer-events: none;
 }
@@ -1205,9 +1222,18 @@ html, body {
 }
 
 .hm-0 { background: var(--tm-sec); }
-.hm-1 { background: color-mix(in srgb, var(--tm-ok) 24%, var(--tm-sec)); }
-.hm-2 { background: color-mix(in srgb, var(--tm-ok) 46%, var(--tm-sec)); }
-.hm-3 { background: color-mix(in srgb, var(--tm-ok) 72%, var(--tm-sec)); }
+.hm-1 {
+  background: var(--tm-hm-1);
+  background: color-mix(in srgb, var(--tm-ok) 24%, var(--tm-sec));
+}
+.hm-2 {
+  background: var(--tm-hm-2);
+  background: color-mix(in srgb, var(--tm-ok) 46%, var(--tm-sec));
+}
+.hm-3 {
+  background: var(--tm-hm-3);
+  background: color-mix(in srgb, var(--tm-ok) 72%, var(--tm-sec));
+}
 .hm-4 { background: var(--tm-ok); }
 
 .hm-foot {
