@@ -8,9 +8,12 @@ process.env.TOKEN_MONITOR_NO_START = '1';
 
 const {
   buildCurrentSnapshot,
+  buildOverviewSnapshot,
   buildPricingResponse,
+  calcStepTps,
   findAppDataDirs,
   flushObservedDurations,
+  formatModelName,
   loadPricing,
   locateConversation,
   parsePricingPayload,
@@ -161,6 +164,55 @@ describe('多目录发现与跨目录定位', () => {
     assert.equal(snap.totals.cache, 2600);
     assert.equal(snap.totals.output, 150);
   });
+
+  it('buildCurrentSnapshot 通过原生 .system_generated/subagents 目录实时发现运行中子会话', () => {
+    const root = makeTempDir('tm-reg-sub-');
+    const hostApp = join(root, 'antigravity');
+    const mainId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const subId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const dataDir = join(hostApp, 'sidecar_data', 'token_monitor');
+    mkdirSync(dataDir, { recursive: true });
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = dataDir;
+
+    // 主会话日志中未出现 subId，仅在 .system_generated/subagents/<subId>.json 注册
+    writeTranscript(
+      hostApp,
+      mainId,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 1,
+        created_at: '2026-12-26T12:00:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 1000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }) + '\n',
+    );
+    const regFile = join(hostApp, 'brain', mainId, '.system_generated', 'subagents', `${subId}.json`);
+    mkdirSync(dirname(regFile), { recursive: true });
+    writeFileSync(regFile, JSON.stringify({ conversationId: subId, state: 'SUBAGENT_STATE_ALIVE' }), 'utf-8');
+
+    writeTranscript(
+      hostApp,
+      subId,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 1,
+        created_at: '2026-12-26T12:00:05Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 500,
+        cache_read_tokens: 1000,
+        output_tokens: 300,
+      }) + '\n',
+    );
+
+    const snap = buildCurrentSnapshot(mainId, loadPricing());
+    assert.equal(snap.found, true);
+    assert.equal(snap.totals.subagentCount, 1);
+    assert.equal(snap.totals.callCount, 2);
+    assert.equal(snap.totals.output, 500);
+    assert.equal(snap.modelDisplay, 'Gemini 4 Neon (XHigh)');
+  });
 });
 
 describe('转录日志解析与增量状态机', () => {
@@ -290,6 +342,251 @@ describe('转录日志解析与增量状态机', () => {
     assert.equal(afterTruncate.calls[0].step, 2);
     assert.equal(afterTruncate.calls[0].durationMs, 4000);
   });
+
+  it('放行 180s~600s 深度思考大输出、拦截低输出异常挂起并过滤 ERROR/CANCELED 速率', () => {
+    const root = makeTempDir('tm-long-');
+    const hostApp = join(root, 'antigravity');
+    const dataDir = join(hostApp, 'sidecar_data', 'token_monitor');
+    mkdirSync(dataDir, { recursive: true });
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = dataDir;
+
+    const convId = '77777777-7777-4777-8777-777777777777';
+    const lines = [
+      // 真实深度思考大输出：27,034 tokens / 212s = 127.5 tok/s，必须保留速率并纳入均速
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 1,
+        status: 'DONE',
+        created_at: '2026-12-26T12:25:43Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 2453,
+        cache_read_tokens: 213768,
+        output_tokens: 27034,
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({ type: 'GENERIC', created_at: '2026-12-26T12:29:15Z', status: 'RUNNING', content: 'ok' }),
+      // 低输出异常卡死 250s（0.8 tok/s），应被守卫拦截
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 2,
+        status: 'DONE',
+        created_at: '2026-12-26T12:30:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 1000,
+        cache_read_tokens: 210000,
+        output_tokens: 200,
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({ type: 'GENERIC', created_at: '2026-12-26T12:34:10Z', status: 'DONE', content: 'hang' }),
+      // ERROR 超时步骤保留 Token 消耗，但不推导速率
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 3,
+        status: 'ERROR',
+        created_at: '2026-12-26T12:35:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 500,
+        cache_read_tokens: 210000,
+        output_tokens: 1500,
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({ type: 'GENERIC', created_at: '2026-12-26T12:35:30Z', status: 'ERROR', content: 'err' }),
+      // 短输出（221 tokens / 15s = 14.7 tok/s）单步展示，但在分层均速中不应稀释大输出主档位
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 4,
+        status: 'DONE',
+        created_at: '2026-12-26T12:36:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 2295,
+        cache_read_tokens: 213522,
+        output_tokens: 221,
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({ type: 'GENERIC', created_at: '2026-12-26T12:36:15Z', status: 'DONE', content: 'ok' }),
+    ];
+
+    writeTranscript(hostApp, convId, lines.join('\n') + '\n', Date.parse('2026-12-26T12:36:20Z'));
+    const parsed = parseTranscript(hostApp, convId, [hostApp]);
+    assert.equal(parsed.calls.length, 4);
+    assert.equal(parsed.calls[0].durationMs, 212000);
+    assert.ok(Math.abs(parsed.calls[0].tps - 27034 / 212) < 0.01);
+    assert.equal(parsed.calls[1].durationMs, null);
+    assert.equal(parsed.calls[1].tps, null);
+    assert.equal(parsed.calls[2].output, 1500);
+    assert.equal(parsed.calls[2].durationMs, null);
+    assert.equal(parsed.calls[2].tps, null);
+    assert.equal(parsed.calls[3].durationMs, 15000);
+    assert.ok(Math.abs(parsed.calls[3].tps - 221 / 15) < 0.01);
+
+    const snap = buildCurrentSnapshot(convId, loadPricing());
+    assert.equal(snap.speed.avgTier, 'high');
+    assert.equal(snap.speed.sampleCount, 1);
+    assert.ok(Math.abs(snap.speed.avgTps - 27034 / 212) < 0.01);
+    assert.equal(calcStepTps(27034, 212000) > 127, true);
+    assert.equal(calcStepTps(200, 250000), null);
+  });
+
+  it('带工具步骤不挤占 timings.json，且历史冗余条目在解析 GENERIC 后自动回收', () => {
+    const root = makeTempDir('tm-clean-timings-');
+    const hostApp = join(root, 'antigravity');
+    const dataDir = join(hostApp, 'sidecar_data', 'token_monitor');
+    mkdirSync(dataDir, { recursive: true });
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = dataDir;
+
+    const convId = '88888888-8888-4888-8888-888888888888';
+    // 预先模拟旧版本遗留在 timings.json 中的带工具冗余记录
+    recordObservedDuration(convId, 1, 15000);
+    flushObservedDurations();
+
+    const toolLine = JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 1,
+      status: 'DONE',
+      created_at: '2026-12-26T12:00:00Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 1000,
+      cache_read_tokens: 0,
+      output_tokens: 600,
+      tool_calls: [{ name: 'read_file' }],
+    });
+    const toolLine2 = JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 3,
+      status: 'DONE',
+      created_at: '2026-12-26T12:00:20Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 1000,
+      cache_read_tokens: 1000,
+      output_tokens: 600,
+      tool_calls: [{ name: 'read_file' }],
+    });
+    const gen1 = JSON.stringify({ type: 'GENERIC', step_index: 2, created_at: '2026-12-26T12:00:10Z', content: 'ok' });
+
+    // step 1 已有 GENERIC（应回收旧 key），step 3 带工具在末尾（不应写入 timings.json）
+    writeTranscript(hostApp, convId, `${toolLine}\n${gen1}\n${toolLine2}\n`, Date.parse('2026-12-26T12:00:35Z'));
+    parseTranscript(hostApp, convId, [hostApp]);
+    flushObservedDurations();
+
+    const persisted1 = JSON.parse(readFileSync(join(dataDir, 'timings.json'), 'utf-8'));
+    assert.equal(Object.prototype.hasOwnProperty.call(persisted1, `${convId}:1`), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(persisted1, `${convId}:3`), false);
+
+    // 追加无工具纯文本回复（含 >180s 大输出）应正常捕获并持久化
+    const textReply = JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      step_index: 5,
+      status: 'DONE',
+      created_at: '2026-12-26T12:01:00Z',
+      model: 'gemini-4-neon-high',
+      input_tokens: 500,
+      cache_read_tokens: 2000,
+      output_tokens: 20000,
+      content: 'long final report',
+    });
+    const gen3 = JSON.stringify({ type: 'GENERIC', step_index: 4, created_at: '2026-12-26T12:00:28Z', content: 'ok' });
+    writeTranscript(
+      hostApp,
+      convId,
+      `${toolLine}\n${gen1}\n${toolLine2}\n${gen3}\n${textReply}\n`,
+      Date.parse('2026-12-26T12:04:20Z'), // 200s -> 100 tok/s
+    );
+    const parsed2 = parseTranscript(hostApp, convId, [hostApp]);
+    flushObservedDurations();
+
+    const lastCall = parsed2.calls[parsed2.calls.length - 1];
+    assert.equal(lastCall.durationMs, 200000);
+    assert.equal(lastCall.tps, 100);
+    const persisted2 = JSON.parse(readFileSync(join(dataDir, 'timings.json'), 'utf-8'));
+    assert.equal(persisted2[`${convId}:5`], 200000);
+  });
+
+  it('正确计入 CHECKPOINT 压缩消耗、推导自动压缩耗时并在停于压缩时修正上下文占用', () => {
+    const root = makeTempDir('tm-ckpt-');
+    const hostApp = join(root, 'antigravity');
+    const dataDir = join(hostApp, 'sidecar_data', 'token_monitor');
+    mkdirSync(dataDir, { recursive: true });
+    process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR = dataDir;
+
+    const convId = '99999999-9999-4999-8999-999999999999';
+    const baseLines = [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 1,
+        status: 'DONE',
+        created_at: '2026-12-26T08:41:38Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 3000,
+        cache_read_tokens: 508000,
+        output_tokens: 200,
+        tool_calls: [{ name: 'run_command' }],
+      }),
+      JSON.stringify({ type: 'GENERIC', step_index: 2, created_at: '2026-12-26T08:41:47Z', content: 'ok' }),
+      JSON.stringify({
+        type: 'CHECKPOINT',
+        step_index: 3,
+        status: 'DONE',
+        created_at: '2026-12-26T08:41:56Z',
+        input_tokens: 3426,
+        cache_read_tokens: 509784,
+        output_tokens: 5447,
+        content: '# Resuming from a compaction',
+      }),
+    ];
+
+    // 场景 A：刚手动 /compact 停在 CHECKPOINT 末尾，上下文窗口应展示压缩后摘要而非 513K 红线
+    writeTranscript(hostApp, convId, baseLines.join('\n') + '\n', Date.parse('2026-12-26T08:42:39Z'));
+    const snapAtCkpt = buildCurrentSnapshot(convId, loadPricing());
+    assert.equal(snapAtCkpt.totals.callCount, 2);
+    assert.equal(snapAtCkpt.context.used, 5447);
+    assert.equal(snapAtCkpt.recentCalls[0].isCheckpoint, true);
+    assert.equal(snapAtCkpt.recentCalls[0].durationMs, 43000);
+
+    // 场景 B：自动压缩后紧跟 PLANNER_RESPONSE，应自动推导压缩耗时并正确产生负 contextDelta
+    const afterAuto = [
+      ...baseLines,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 4,
+        status: 'DONE',
+        created_at: '2026-12-26T08:42:39Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 39100,
+        cache_read_tokens: 0,
+        output_tokens: 600,
+        tool_calls: [{ name: 'read_file' }],
+      }),
+      JSON.stringify({ type: 'GENERIC', step_index: 5, created_at: '2026-12-26T08:42:47Z', content: 'ok' }),
+    ];
+    const convId2 = '99999999-9999-4999-8999-999999999998';
+    writeTranscript(hostApp, convId2, afterAuto.join('\n') + '\n', Date.parse('2026-12-26T08:42:50Z'));
+    const snapAuto = buildCurrentSnapshot(convId2, loadPricing());
+    assert.equal(snapAuto.totals.callCount, 3);
+    assert.equal(snapAuto.context.used, 39100);
+    const ckptCall = snapAuto.recentCalls.find((c) => c.isCheckpoint);
+    assert.ok(ckptCall);
+    assert.equal(ckptCall.model, 'gemini-4-neon-xhigh');
+    assert.equal(ckptCall.durationMs, 43000);
+    assert.ok(snapAuto.recentCalls[0].contextDelta < -400000);
+
+    // 场景 C：手动 /compact 后隔很久用户发 USER_INPUT，严禁用 USER_INPUT 推导耗时
+    const convId3 = '99999999-9999-4999-8999-999999999997';
+    const manualLines = [
+      ...baseLines,
+      JSON.stringify({ type: 'USER_INPUT', step_index: 4, created_at: '2026-12-26T09:00:00Z', content: 'continue' }),
+    ];
+    writeTranscript(hostApp, convId3, manualLines.join('\n') + '\n', Date.parse('2026-12-26T09:00:05Z'));
+    const parsedManual = parseTranscript(hostApp, convId3, [hostApp]);
+    assert.equal(parsedManual.calls[1].isCheckpoint, true);
+    assert.equal(parsedManual.calls[1].durationMs, null);
+
+    // 全局总览同步计入 CHECKPOINT 消耗与分层均速
+    const overview = buildOverviewSnapshot('all', loadPricing());
+    assert.ok(overview.totals.callCount >= 3);
+    const neonModel = overview.models.find((m) => m.model === 'gemini-4-neon-xhigh');
+    assert.ok(neonModel);
+    assert.equal(neonModel.avgTier, 'high');
+  });
 });
 
 describe('单价规则、载荷安全防护与耗时持久化', () => {
@@ -308,6 +605,13 @@ describe('单价规则、载荷安全防护与耗时持久化', () => {
     assert.equal(ruleForModel('gemini-2.5-flash-lite-preview', pricing).input, 0.075);
     assert.equal(ruleForModel('my-claude-sonnet-next', pricing).contextLimit, 200000);
     assert.equal(ruleForModel('completely-unknown-model', pricing).input, 9);
+
+    // 默认预置覆盖 Claude Opus 5.5 512K 上下文及 xhigh 美化格式
+    const defPricing = loadPricing();
+    assert.equal(ruleForModel('claude-opus-5-5-high', defPricing).contextLimit, 512000);
+    assert.equal(formatModelName('gemini-4-neon-xhigh'), 'Gemini 4 Neon (XHigh)');
+    assert.equal(formatModelName('gemini-4-neon-high'), 'Gemini 4 Neon (High)');
+    assert.equal(formatModelName('claude-opus-5-5-high'), 'Claude Opus 5.5 (High)');
   });
 
   it('savePricing 保留空值、支持更新 fallback 并过滤危险键与超限键数', () => {

@@ -599,6 +599,10 @@ html, body {
   color: var(--tm-ok);
 }
 
+.call-badge.ckpt {
+  color: var(--tm-warn);
+}
+
 .call-tps {
   font-family: var(--tm-mono);
   font-variant-numeric: tabular-nums;

@@ -38,12 +38,16 @@ const DELEGATION_RESPONSE_HINT_RE = /conversationId|conversation_id|conversation
 const MAX_TRANSCRIPT_CACHE = 1000;
 const MAX_OVERVIEW_CACHE = 16;
 const MAX_RECENT_CALLS = 100;
-const MAX_TIMING_ENTRIES = 4000;
+const MAX_TIMING_ENTRIES = 12_000;
 const MIN_DURATION_MS = 150;
 const MIN_AVG_DURATION_MS = 400;
 const MAX_DURATION_MS = 180_000;
-const MAX_AVG_DURATION_MS = 120_000;
+const EXTENDED_MAX_DURATION_MS = 600_000;
+const LONG_STEP_MIN_OUTPUT_TOKENS = 2000;
+const LONG_STEP_MIN_TPS = 5;
 const MIN_AVG_OUTPUT_TOKENS = 20;
+const AVG_TIER_HIGH_OUTPUT_TOKENS = 500;
+const AVG_TIER_MID_OUTPUT_TOKENS = 150;
 const MAX_VALID_TPS = 1500;
 const MAX_PRICING_BODY_BYTES = 64 * 1024;
 const MAX_CUSTOM_MODEL_KEYS = 200;
@@ -70,13 +74,20 @@ const DEFAULT_PRICING = {
     output: 10.0,
   },
   models: {
+    'gemini-4-neon-xhigh': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
     'gemini-4-neon-high': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
     'gemini-4-neon': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-4-hydrogen': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-4-argon': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-helium': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
+    'gemini-3.8-flash': { contextLimit: 512000, input: 0.15, cache: 0.0375, output: 0.6 },
     'gemini-3-pro': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
     'gemini-3-flash': { contextLimit: 512000, input: 0.15, cache: 0.0375, output: 0.6 },
     'gemini-2.5-pro': { contextLimit: 512000, input: 1.25, cache: 0.3125, output: 10.0 },
     'gemini-2.5-flash': { contextLimit: 512000, input: 0.15, cache: 0.0375, output: 0.6 },
     'gemini-2.5-flash-lite': { contextLimit: 512000, input: 0.075, cache: 0.01875, output: 0.3 },
+    'claude-opus-5-5': { contextLimit: 512000, input: 15.0, cache: 1.5, output: 75.0 },
+    'claude-opus-5': { contextLimit: 512000, input: 15.0, cache: 1.5, output: 75.0 },
     'claude-opus-4': { contextLimit: 200000, input: 15.0, cache: 1.5, output: 75.0 },
     'claude-sonnet-4': { contextLimit: 200000, input: 3.0, cache: 0.3, output: 15.0 },
   },
@@ -213,7 +224,7 @@ function ensureTimingsLoaded() {
     if (raw && typeof raw === 'object') {
       for (const [k, v] of Object.entries(raw)) {
         const ms = Number(v);
-        if (k && Number.isFinite(ms) && ms >= MIN_DURATION_MS && ms <= MAX_DURATION_MS) {
+        if (k && Number.isFinite(ms) && ms >= MIN_DURATION_MS && ms <= EXTENDED_MAX_DURATION_MS) {
           observedDurations.set(k, Math.round(ms));
         }
       }
@@ -223,14 +234,25 @@ function ensureTimingsLoaded() {
   }
 }
 
+function isValidStepDuration(output, durationMs) {
+  if (!(output > 0) || !(durationMs >= MIN_DURATION_MS)) return false;
+  if (durationMs <= MAX_DURATION_MS) return true;
+  if (durationMs <= EXTENDED_MAX_DURATION_MS) {
+    const tps = output / (durationMs / 1000);
+    return Number.isFinite(tps) && output >= LONG_STEP_MIN_OUTPUT_TOKENS && tps >= LONG_STEP_MIN_TPS;
+  }
+  return false;
+}
+
 function getObservedDuration(convId, step) {
   ensureTimingsLoaded();
   return observedDurations.get(`${convId}:${step}`) ?? null;
 }
 
-function recordObservedDuration(convId, step, durationMs) {
+function recordObservedDuration(convId, step, durationMs, output = null) {
   const ms = Math.round(Number(durationMs));
-  if (!Number.isFinite(ms) || ms < MIN_DURATION_MS || ms > MAX_DURATION_MS) return;
+  if (!Number.isFinite(ms) || ms < MIN_DURATION_MS || ms > EXTENDED_MAX_DURATION_MS) return;
+  if (output !== null && !isValidStepDuration(output, ms)) return;
   ensureTimingsLoaded();
   const key = `${convId}:${step}`;
   // 保留首次落盘时捕获的精准耗时，避免后续文件 mtime 漂移覆盖
@@ -244,8 +266,16 @@ function recordObservedDuration(convId, step, durationMs) {
   scheduleTimingsFlush();
 }
 
+function deleteObservedDuration(convId, step) {
+  ensureTimingsLoaded();
+  const key = `${convId}:${step}`;
+  if (!observedDurations.delete(key)) return;
+  timingsDirty = true;
+  scheduleTimingsFlush();
+}
+
 function calcStepTps(output, durationMs) {
-  if (!(output > 0) || !(durationMs >= MIN_DURATION_MS) || durationMs > MAX_DURATION_MS) return null;
+  if (!isValidStepDuration(output, durationMs)) return null;
   const tps = output / (durationMs / 1000);
   if (!Number.isFinite(tps) || tps <= 0 || tps > MAX_VALID_TPS) return null;
   return tps;
@@ -257,8 +287,52 @@ function isAvgSpeedSample(output, durationMs, tps, estimated = false) {
     tps !== null &&
     output >= MIN_AVG_OUTPUT_TOKENS &&
     durationMs >= MIN_AVG_DURATION_MS &&
-    durationMs <= MAX_AVG_DURATION_MS
+    isValidStepDuration(output, durationMs)
   );
+}
+
+function createAvgSpeedAccumulator() {
+  return {
+    high: { output: 0, durationMs: 0, count: 0 },
+    mid: { output: 0, durationMs: 0, count: 0 },
+    all: { output: 0, durationMs: 0, count: 0 },
+  };
+}
+
+function addAvgSpeedSample(acc, output, durationMs, tps, estimated = false) {
+  if (!isAvgSpeedSample(output, durationMs, tps, estimated)) return;
+  acc.all.output += output;
+  acc.all.durationMs += durationMs;
+  acc.all.count += 1;
+  if (output >= AVG_TIER_MID_OUTPUT_TOKENS) {
+    acc.mid.output += output;
+    acc.mid.durationMs += durationMs;
+    acc.mid.count += 1;
+  }
+  if (output >= AVG_TIER_HIGH_OUTPUT_TOKENS) {
+    acc.high.output += output;
+    acc.high.durationMs += durationMs;
+    acc.high.count += 1;
+  }
+}
+
+function finalizeAvgSpeed(acc) {
+  // 优先采用长输出样本（>=500 Token）计算加权均速以显著削弱长上下文 TTFT 稀释；样本不足时逐级优雅降级
+  const tiers = [
+    ['high', acc.high],
+    ['mid', acc.mid],
+    ['all', acc.all],
+  ];
+  for (const [tier, bucket] of tiers) {
+    if (bucket.durationMs > 0 && bucket.count > 0) {
+      return {
+        avgTps: bucket.output / (bucket.durationMs / 1000),
+        sampleCount: bucket.count,
+        avgTier: tier,
+      };
+    }
+  }
+  return { avgTps: null, sampleCount: 0, avgTier: null };
 }
 
 function sanitizeModelRule(rule, base) {
@@ -396,15 +470,20 @@ function formatModelName(raw) {
   if (!trimmed || trimmed.toLowerCase() === 'unknown') return '未知模型';
   const parts = trimmed.split(/[-_]+/).filter(Boolean);
   if (!parts.length) return trimmed;
-  const qualifiers = new Set(['high', 'low', 'medium', 'fast', 'thinking', 'preview', 'exp']);
+  const qualifiers = new Set(['xhigh', 'high', 'low', 'medium', 'fast', 'thinking', 'preview', 'exp']);
+  const qualifierLabels = { xhigh: 'XHigh' };
   const main = [];
   const tags = [];
   for (const p of parts) {
     const lower = p.toLowerCase();
     if (qualifiers.has(lower)) {
-      tags.push(lower.charAt(0).toUpperCase() + lower.slice(1));
+      tags.push(qualifierLabels[lower] || lower.charAt(0).toUpperCase() + lower.slice(1));
     } else if (/^\d+(\.\d+)?$/.test(p)) {
-      main.push(p);
+      if (main.length > 0 && /^\d$/.test(p) && /^\d$/.test(main[main.length - 1])) {
+        main[main.length - 1] = `${main[main.length - 1]}.${p}`;
+      } else {
+        main.push(p);
+      }
     } else {
       main.push(lower.charAt(0).toUpperCase() + lower.slice(1));
     }
@@ -486,6 +565,21 @@ function transcriptPath(appData, convId) {
   return join(appData, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
 }
 
+function collectRegisteredSubagents(appData, convId) {
+  if (!appData || !convId) return [];
+  const subDir = join(appData, 'brain', convId, '.system_generated', 'subagents');
+  const selfLower = convId.toLowerCase();
+  const ids = [];
+  for (const entry of safeReaddir(subDir)) {
+    if (!entry.endsWith('.json')) continue;
+    const rawId = entry.slice(0, -5);
+    if (!ID_RE.test(rawId)) continue;
+    const norm = rawId.toLowerCase();
+    if (norm !== selfLower) ids.push(norm);
+  }
+  return ids;
+}
+
 function getCachedTranscriptEntry(fp) {
   const cached = transcriptCache.get(fp);
   if (!cached) return null;
@@ -555,6 +649,9 @@ function createParserState(selfLower) {
     // 用于推导单步端到端耗时（流式多工具调用时取最后一条对应 GENERIC 的起始时间戳）
     pendingDurationCall: null,
     pendingDurationRemaining: 0,
+    // 用于推导自动压缩 CHECKPOINT 耗时（紧跟自动续跑 PLANNER_RESPONSE 时取其起始时间）
+    pendingCheckpointCall: null,
+    // 仅用于无工具调用的纯文本完成回复 / CHECKPOINT，借助文件 mtime 捕获落盘耗时
     lastRecordCall: null,
     byteOffset: 0,
     ino: 0,
@@ -579,6 +676,7 @@ function cloneParserState(state) {
     pendingToolFlags: [...state.pendingToolFlags],
     pendingDurationCall: remapRef(state.pendingDurationCall),
     pendingDurationRemaining: state.pendingDurationRemaining,
+    pendingCheckpointCall: remapRef(state.pendingCheckpointCall),
     lastRecordCall: remapRef(state.lastRecordCall),
     byteOffset: state.byteOffset,
     ino: state.ino,
@@ -589,15 +687,15 @@ function cloneParserState(state) {
 
 function feedTranscriptLines(state, text, fallbackMtime) {
   if (!text) return;
-  const resolvePendingByNextTs = (nextTs) => {
-    const target = state.pendingDurationCall;
+  const resolveDurationByNextTs = (target, nextTs, allowFallback = true) => {
     if (!target || target.rawTs === null) return;
     if (!Number.isFinite(nextTs)) return;
     const dt = Math.round(nextTs - target.rawTs);
-    if (dt >= MIN_DURATION_MS && dt <= MAX_DURATION_MS) {
+    if (isValidStepDuration(target.output, dt)) {
       target.durationMs = dt;
       target.fallbackDurationMs = null;
     } else if (
+      allowFallback &&
       target.durationMs === null &&
       dt >= 0 &&
       dt < MIN_DURATION_MS &&
@@ -641,7 +739,13 @@ function feedTranscriptLines(state, text, fallbackMtime) {
       const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
       const isDone = !obj.status || obj.status === 'DONE';
 
-      // 不使用下一条 PLANNER_RESPONSE 推导前一条耗时，避免将轮间等待或未记录的工具执行时间计入生成速率
+      // 若前一条是自动压缩 CHECKPOINT 且紧跟本条续跑 PLANNER_RESPONSE，可据此推导压缩耗时
+      if (state.pendingCheckpointCall) {
+        resolveDurationByNextTs(state.pendingCheckpointCall, rawTs, false);
+        state.pendingCheckpointCall = null;
+      }
+
+      // 不使用下一条 PLANNER_RESPONSE 推导前一条普通调用耗时，避免将轮间等待或工具执行时间计入生成速率
       state.pendingDurationCall = null;
       state.pendingDurationRemaining = 0;
       state.lastRecordCall = null;
@@ -655,17 +759,22 @@ function feedTranscriptLines(state, text, fallbackMtime) {
           input,
           cache,
           output,
+          isCheckpoint: false,
           durationMs: null,
           fallbackDurationMs: null,
           durationEstimated: false,
           tps: null,
         };
         state.rawCalls.push(callItem);
-        if (hasTools) {
-          state.pendingDurationCall = callItem;
-          state.pendingDurationRemaining = obj.tool_calls.length;
+        if (isDone) {
+          if (hasTools) {
+            state.pendingDurationCall = callItem;
+            state.pendingDurationRemaining = obj.tool_calls.length;
+          } else {
+            // 仅无工具调用的纯文本回复需要依赖文件 mtime 观测落盘耗时，避免带工具记录挤爆 timings.json
+            state.lastRecordCall = callItem;
+          }
         }
-        state.lastRecordCall = isDone ? callItem : null;
       }
       state.pendingToolFlags = [];
       if (hasTools) {
@@ -689,13 +798,60 @@ function feedTranscriptLines(state, text, fallbackMtime) {
           }
         }
       }
+    } else if (obj.type === 'CHECKPOINT') {
+      // 上下文压缩（自动压缩或 /compact）是一次真实 LLM 摘要调用，需计入 Token 与费用
+      const input = Number(obj.input_tokens) || 0;
+      const cache = Number(obj.cache_read_tokens) || 0;
+      const output = Number(obj.output_tokens) || 0;
+      const rawModel = extractRawModelName(obj);
+      if (rawModel) {
+        state.lastKnownModel = rawModel;
+        if (!state.firstKnownModel) {
+          state.firstKnownModel = rawModel;
+          for (const c of state.rawCalls) {
+            if (c.model === 'unknown') c.model = rawModel;
+          }
+        }
+      }
+      const model = rawModel || state.lastKnownModel || 'unknown';
+      const rawTs = typeof obj.created_at === 'string' ? Date.parse(obj.created_at) : NaN;
+      const isDone = !obj.status || obj.status === 'DONE';
+
+      state.pendingDurationCall = null;
+      state.pendingDurationRemaining = 0;
+      state.pendingCheckpointCall = null;
+      state.lastRecordCall = null;
+      state.pendingToolFlags = [];
+
+      if (input > 0 || cache > 0 || output > 0) {
+        const callItem = {
+          step: Number(obj.step_index) || 0,
+          ts: Number.isFinite(rawTs) ? rawTs : fallbackMtime,
+          rawTs: Number.isFinite(rawTs) ? rawTs : null,
+          model,
+          input,
+          cache,
+          output,
+          isCheckpoint: true,
+          durationMs: null,
+          fallbackDurationMs: null,
+          durationEstimated: false,
+          tps: null,
+        };
+        state.rawCalls.push(callItem);
+        if (isDone) {
+          state.pendingCheckpointCall = callItem;
+          state.lastRecordCall = callItem;
+        }
+      }
     } else {
       state.lastRecordCall = null;
+      state.pendingCheckpointCall = null;
       // 流式多工具调用时宿主会在首个工具生成完毕后就写入第一条 GENERIC，
       // 持续消费直到本轮工具对应的全部 GENERIC 结束（最后一条的起始时间即模型生成完毕时刻）
       if (state.pendingDurationCall && state.pendingDurationRemaining > 0 && obj.type === 'GENERIC') {
         const nextTs = typeof obj.created_at === 'string' ? Date.parse(obj.created_at) : NaN;
-        resolvePendingByNextTs(nextTs);
+        resolveDurationByNextTs(state.pendingDurationCall, nextTs, true);
         state.pendingDurationRemaining -= 1;
         if (state.pendingDurationRemaining <= 0) {
           state.pendingDurationCall = null;
@@ -759,16 +915,16 @@ function finalizeTranscript(state, st, key, appData, dirs) {
   const selfLower = state.selfLower;
   let lastObservedOverride = null;
 
-  // 若文件最后一条有效记录就是 PLANNER_RESPONSE，文件 mtime 即该回复写完落盘的毫秒时间
+  // 若文件最后一条有效记录是无工具的纯文本 PLANNER_RESPONSE 或 CHECKPOINT，文件 mtime 即落盘完成时间
   if (state.lastRecordCall && state.lastRecordCall.durationMs === null && state.lastRecordCall.rawTs !== null) {
     const existingObs = getObservedDuration(selfLower, state.lastRecordCall.step);
     if (existingObs !== null) {
       lastObservedOverride = existingObs;
     } else {
       const dt = Math.round(st.mtime - state.lastRecordCall.rawTs);
-      if (dt >= MIN_DURATION_MS && dt <= MAX_DURATION_MS) {
+      if (isValidStepDuration(state.lastRecordCall.output, dt)) {
         lastObservedOverride = dt;
-        recordObservedDuration(selfLower, state.lastRecordCall.step, dt);
+        recordObservedDuration(selfLower, state.lastRecordCall.step, dt, state.lastRecordCall.output);
       }
     }
   }
@@ -778,9 +934,12 @@ function finalizeTranscript(state, st, key, appData, dirs) {
     const model = c.model === 'unknown' && state.firstKnownModel ? state.firstKnownModel : c.model;
     let durationMs = c.durationMs;
     let durationEstimated = false;
-    if (durationMs === null) {
+    if (durationMs !== null) {
+      // 若已由 GENERIC / 自动压缩精确推导耗时，温和回收旧版残留的 timings.json 冗余条目
+      deleteObservedDuration(selfLower, c.step);
+    } else {
       const obs = c === state.lastRecordCall && lastObservedOverride !== null ? lastObservedOverride : getObservedDuration(selfLower, c.step);
-      if (obs !== null) {
+      if (obs !== null && isValidStepDuration(c.output, obs)) {
         durationMs = obs;
       } else if (c.fallbackDurationMs !== null) {
         durationMs = c.fallbackDurationMs;
@@ -794,16 +953,21 @@ function finalizeTranscript(state, st, key, appData, dirs) {
       input: c.input,
       cache: c.cache,
       output: c.output,
+      isCheckpoint: Boolean(c.isCheckpoint),
       durationMs,
       durationEstimated,
       tps: calcStepTps(c.output, durationMs),
     };
   });
 
-  // 仅保留磁盘上真实存在 transcript.jsonl 的子会话（支持跨同级 appData 目录），避免误关联
+  // 合并转录日志提取与原生 .system_generated/subagents 注册目录，仅保留磁盘真实存在日志的子会话
   const lookupDirs = dirs || findAppDataDirs();
+  const candidateSubagents = new Set(state.subagentIds);
+  for (const regId of collectRegisteredSubagents(appData, selfLower)) {
+    candidateSubagents.add(regId);
+  }
   const validSubagents = [];
-  for (const sid of state.subagentIds) {
+  for (const sid of candidateSubagents) {
     if (resolveConversationLocation(sid, lookupDirs, appData)) {
       validSubagents.push(sid);
     }
@@ -948,8 +1112,9 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
   }
 
   // Gather transitive subagents safely across sibling appData dirs (case-insensitive dedupe)
+  // 实时合并原生 .system_generated/subagents 注册目录，即使主日志未新增行也能立即发现新派发子助手
   const visited = new Set([convId.toLowerCase()]);
-  const queue = [...main.subagents];
+  const queue = [...main.subagents, ...collectRegisteredSubagents(appData, convId)];
   const subParsed = [];
   while (queue.length) {
     const rawSid = queue.shift();
@@ -961,7 +1126,7 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
     const sp = parseTranscript(subLoc.appData, sid, dirs);
     if (!sp) continue;
     subParsed.push(sp);
-    for (const nextId of sp.subagents) {
+    for (const nextId of [...sp.subagents, ...collectRegisteredSubagents(subLoc.appData, sid)]) {
       const nextNorm = typeof nextId === 'string' ? nextId.toLowerCase() : '';
       if (nextNorm && !visited.has(nextNorm)) queue.push(nextNorm);
     }
@@ -983,9 +1148,7 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
   let callCount = 0;
   let costUsd = 0;
   let savedUsd = 0;
-  let speedOutput = 0;
-  let speedDurationMs = 0;
-  let speedSamples = 0;
+  const speedAcc = createAvgSpeedAccumulator();
   const modelsSeen = new Set();
   const allCalls = [];
   let seq = 0;
@@ -1004,11 +1167,7 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
       costUsd += cost;
       savedUsd += saved;
 
-      if (isAvgSpeedSample(c.output, c.durationMs, c.tps, c.durationEstimated)) {
-        speedOutput += c.output;
-        speedDurationMs += c.durationMs;
-        speedSamples += 1;
-      }
+      addAvgSpeedSample(speedAcc, c.output, c.durationMs, c.tps, c.durationEstimated);
 
       const ctxNow = c.input + c.cache;
       const contextDelta = prevCtx !== null ? ctxNow - prevCtx : null;
@@ -1020,6 +1179,7 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
         step: c.step,
         seq: seq++,
         isSubagent,
+        isCheckpoint: Boolean(c.isCheckpoint),
         convShort: tr.convId.slice(0, 6),
         model: c.model,
         modelDisplay: formatModelName(c.model),
@@ -1052,13 +1212,14 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
     allCalls.find((c) => !c.isSubagent && c.tps !== null) ||
     allCalls.find((c) => c.tps !== null) ||
     null;
-  const avgTps = speedDurationMs > 0 ? speedOutput / (speedDurationMs / 1000) : null;
+  const { avgTps, sampleCount: speedSamples, avgTier } = finalizeAvgSpeed(speedAcc);
 
   const lastCall = main.calls.length ? main.calls[main.calls.length - 1] : null;
   const activeModel = lastCall?.model || [...modelsSeen][0] || 'unknown';
   const activeRule = ruleForModel(activeModel, pricing);
-  const contextCache = lastCall ? lastCall.cache : 0;
-  const contextInput = lastCall ? lastCall.input : 0;
+  // 若最新记录恰好是 CHECKPOINT 压缩，原满载上下文已折叠为摘要输出，避免进度条误停在压缩前红线
+  const contextCache = lastCall ? (lastCall.isCheckpoint ? 0 : lastCall.cache) : 0;
+  const contextInput = lastCall ? (lastCall.isCheckpoint ? lastCall.output : lastCall.input) : 0;
   const contextUsed = contextCache + contextInput;
   const contextLimit = activeRule.contextLimit;
   const contextPct = contextLimit > 0 ? Math.min(100, (contextUsed / contextLimit) * 100) : 0;
@@ -1090,6 +1251,7 @@ function buildCurrentSnapshot(requestedConvId, pricing) {
       lastEstimated: latestSpeedCall ? Boolean(latestSpeedCall.durationEstimated) : false,
       lastOutput: latestSpeedCall ? latestSpeedCall.output : 0,
       avgTps,
+      avgTier,
       sampleCount: speedSamples,
     },
     totals: {
@@ -1288,8 +1450,7 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
           costUsd: 0,
           savedUsd: 0,
           calls: 0,
-          speedOutput: 0,
-          speedDurationMs: 0,
+          speedAcc: createAvgSpeedAccumulator(),
         };
         byModel.set(c.model, bucket);
       }
@@ -1300,10 +1461,7 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
       bucket.costUsd += cost;
       bucket.savedUsd += saved;
       bucket.calls += 1;
-      if (isAvgSpeedSample(c.output, c.durationMs, c.tps, c.durationEstimated)) {
-        bucket.speedOutput += c.output;
-        bucket.speedDurationMs += c.durationMs;
-      }
+      addAvgSpeedSample(bucket.speedAcc, c.output, c.durationMs, c.tps, c.durationEstimated);
 
       if (c.ts >= recentCutoffTs) {
         recentPool.push({
@@ -1311,6 +1469,7 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
           ts: c.ts,
           step: c.step,
           seq: seq++,
+          isCheckpoint: Boolean(c.isCheckpoint),
           convId: tr.convId,
           convShort: tr.convId.slice(0, 6),
           model: c.model,
@@ -1346,13 +1505,16 @@ function buildOverviewSnapshot(range, pricing, requestedEtag = '', options = {})
 
   const models = [...byModel.values()]
     .sort((a, b) => b.total - a.total)
-    .map(({ speedOutput: mOut, speedDurationMs: mDur, ...m }) => {
+    .map(({ speedAcc: mAcc, ...m }) => {
       const mInAll = m.input + m.cache;
+      const { avgTps, avgTier, sampleCount: avgSamples } = finalizeAvgSpeed(mAcc);
       return {
         ...m,
         pct: totalTokens > 0 ? (m.total / totalTokens) * 100 : 0,
         cacheHitRate: mInAll > 0 ? (m.cache / mInAll) * 100 : 0,
-        avgTps: mDur > 0 ? mOut / (mDur / 1000) : null,
+        avgTps,
+        avgTier,
+        avgSamples,
       };
     });
 
@@ -1489,7 +1651,7 @@ function buildPricingResponse() {
 const WATCH_INTERVAL_MS = 1000;
 const ACTIVE_WINDOW_MS = 90_000;
 const WATCHER_IDLE_MS = 300_000;
-const MAX_FILE_WATCHERS = 8;
+const MAX_FILE_WATCHERS = 24;
 const lastWatchedStats = new Map(); // filePath -> `${mtime}:${size}`
 const activeFileWatchers = new Map(); // filePath -> { watcher, lastActiveMs }
 const trackedActiveConvs = new Map(); // filePath -> { appData, entry, lastActiveMs }
@@ -1944,8 +2106,10 @@ export {
   buildCurrentSnapshot,
   buildOverviewSnapshot,
   buildPricingResponse,
+  calcStepTps,
   findAppDataDirs,
   flushObservedDurations,
+  formatModelName,
   loadPricing,
   locateConversation,
   parsePricingPayload,

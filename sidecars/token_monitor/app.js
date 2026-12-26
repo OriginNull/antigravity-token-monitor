@@ -262,19 +262,35 @@
     return `${m}m ${s}s`;
   }
 
-  function tpsTone(tps, output = 100) {
+  function tpsTone(tps, output = 500) {
     if (tps === null || tps === undefined || !Number.isFinite(Number(tps))) return '';
     const n = Number(tps);
     if (n >= 50) return 'fast';
-    if (n < 15 && Number(output) >= 80) return 'slow';
+    // 短输出在长上下文下主要耗时来自首字等待（TTFT），仅在 ≥500 Token 输出依然慢时标黄告警
+    if (n < 15 && Number(output) >= 500) return 'slow';
     return '';
   }
 
-  function fmtSpeedTitle(durationMs, estimated = false) {
+  function fmtSpeedTitle(durationMs, estimated = false, output = 0) {
     const dur = durationMs
       ? `耗时${estimated ? '约 ' : ' '}${fmtDuration(durationMs)}${estimated ? '（同秒估算）' : ''} · `
       : '';
-    return `${dur}端到端输出速度（含思考与首字等待）`;
+    const shortNote = !estimated && Number(output) > 0 && Number(output) < 500 ? '，短输出受首字延迟影响较大' : '';
+    return `${dur}端到端输出速度（含思考与首字等待${shortNote}）`;
+  }
+
+  function fmtAvgSpeedTitle(avgTier, sampleCount) {
+    const n = Number(sampleCount) || 0;
+    if (avgTier === 'high' && n > 0) {
+      return `端到端加权均速（优先统计 ${n} 次 ≥500 Token 长输出，减少首字等待稀释）`;
+    }
+    if (avgTier === 'mid' && n > 0) {
+      return `端到端加权均速（统计 ${n} 次 ≥150 Token 输出，含思考与首字等待）`;
+    }
+    if (avgTier === 'all' && n > 0) {
+      return `端到端加权均速（统计 ${n} 次有效输出，含思考与首字等待）`;
+    }
+    return '端到端输出速度（含思考与首字等待），均速优先统计长输出样本';
   }
 
   const esc = (s) =>
@@ -350,7 +366,8 @@
         const tone = tpsTone(c.tps, c.output);
         const tpsClass = tone ? `call-tps ${tone}` : 'call-tps';
         const hitPct = Math.round(Number(c.cacheHitRate) || 0);
-        const subTitle = c.isSubagent ? `子助手 ${c.convShort || ''} · ${modelLabel}` : modelLabel;
+        const rolePrefix = c.isCheckpoint ? '上下文压缩 · ' : '';
+        const subTitle = c.isSubagent ? `${rolePrefix}子助手 ${c.convShort || ''} · ${modelLabel}` : `${rolePrefix}${modelLabel}`;
 
         return `
           <div class="call-item${isNew ? ' call-new' : ''}" title="${esc(subTitle)}">
@@ -358,6 +375,7 @@
               <div class="call-left">
                 <span class="call-time">${fmtTime(c.ts)}</span>
                 ${c.isSubagent ? '<span class="call-badge">子</span>' : ''}
+                ${c.isCheckpoint ? '<span class="call-badge ckpt">压缩</span>' : ''}
               </div>
               <div class="call-right">
                 <span class="call-total">${fmtTokens(c.total)}</span>
@@ -368,7 +386,7 @@
             <div class="call-row-mid">
               <span class="call-model">${esc(modelLabel)}</span>
               <div class="call-mid-right">
-                ${tpsText ? `<span class="${tpsClass}" title="${esc(fmtSpeedTitle(c.durationMs, c.durationEstimated))}">${tpsText}</span>` : ''}
+                ${tpsText ? `<span class="${tpsClass}" title="${esc(fmtSpeedTitle(c.durationMs, c.durationEstimated, c.output))}">${tpsText}</span>` : ''}
                 ${deltaText ? `<span class="${deltaClass}" title="${esc(fmtDeltaTitle(c.contextDelta))}">${deltaText}</span>` : ''}
               </div>
             </div>` : ''}
@@ -424,11 +442,16 @@
 
     // 单行输出速度栏
     const sp = data.speed || {};
+    const speedBarEl = $('cur-speed-bar');
+    if (speedBarEl) {
+      speedBarEl.title = fmtAvgSpeedTitle(sp.avgTier, sp.sampleCount);
+    }
     const lastTpsEl = $('cur-last-tps');
     if (lastTpsEl) {
       const lastTpsText = fmtTps(sp.lastTps);
       lastTpsEl.textContent = lastTpsText || '—';
       lastTpsEl.className = 'speed-val';
+      lastTpsEl.title = sp.lastTps ? fmtSpeedTitle(sp.lastDurationMs, sp.lastEstimated, sp.lastOutput) : '';
       const tone = tpsTone(sp.lastTps, sp.lastOutput);
       if (tone === 'fast') lastTpsEl.classList.add('ok-text');
       else if (tone === 'slow') lastTpsEl.classList.add('warn-text');
@@ -752,8 +775,9 @@
           const color = MODEL_COLORS[idx % MODEL_COLORS.length];
           const width = Math.max(2, Math.min(100, m.pct));
           const mTps = fmtTps(m.avgTps, true);
-          const mTone = tpsTone(m.avgTps, 100);
+          const mTone = tpsTone(m.avgTps, 500);
           const mTpsClass = mTone ? `model-tps ${mTone}` : 'model-tps';
+          const mTpsTitle = fmtAvgSpeedTitle(m.avgTier, m.avgSamples);
           const mInAll = (Number(m.input) || 0) + (Number(m.cache) || 0);
           const mHit = Number(m.cacheHitRate) || 0;
           const mHitText = mHit === 0 ? '0%' : `${mHit.toFixed(1)}%`;
@@ -766,7 +790,7 @@
                 <div class="model-title-wrap">
                   <span class="model-name" title="${esc(m.model)}">${esc(m.display)}</span>
                   <div class="model-badges">
-                    ${mTps ? `<span class="${mTpsClass}" title="周期内加权平均输出速度（含思考与首字等待）">${mTps}</span>` : ''}
+                    ${mTps ? `<span class="${mTpsClass}" title="${esc(mTpsTitle)}">${mTps}</span>` : ''}
                     ${mInAll > 0 ? `<span class="${mCacheClass}" title="${esc(mCacheTitle)}">缓存 ${mHitText}</span>` : ''}
                   </div>
                 </div>
@@ -831,7 +855,7 @@
         const tpsClass = tone ? `call-tps ${tone}` : 'call-tps';
         const hitPct = Math.round(Number(c.cacheHitRate) || 0);
         const modelLabel = c.modelDisplay || c.model || '';
-        const title = `${modelLabel} · 会话 ${c.convShort || ''}`;
+        const title = `${c.isCheckpoint ? '上下文压缩 · ' : ''}${modelLabel} · 会话 ${c.convShort || ''}`;
 
         return `
           <div class="call-item${isNew ? ' call-new' : ''}" title="${esc(title)}">
@@ -839,6 +863,7 @@
               <div class="call-left">
                 <span class="call-time">${fmtTime(c.ts, true)}</span>
                 ${isCur ? '<span class="call-badge cur">当前</span>' : ''}
+                ${c.isCheckpoint ? '<span class="call-badge ckpt">压缩</span>' : ''}
               </div>
               <div class="call-right">
                 <span class="call-total">${fmtTokens(c.total)}</span>
@@ -849,7 +874,7 @@
             <div class="call-row-mid">
               <span class="call-model">${esc(modelLabel)}</span>
               <div class="call-mid-right">
-                ${tpsText ? `<span class="${tpsClass}" title="${esc(fmtSpeedTitle(c.durationMs, c.durationEstimated))}">${tpsText}</span>` : ''}
+                ${tpsText ? `<span class="${tpsClass}" title="${esc(fmtSpeedTitle(c.durationMs, c.durationEstimated, c.output))}">${tpsText}</span>` : ''}
                 ${deltaText ? `<span class="${deltaClass}" title="${esc(fmtDeltaTitle(c.contextDelta))}">${deltaText}</span>` : ''}
               </div>
             </div>` : ''}
