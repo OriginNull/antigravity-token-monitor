@@ -463,15 +463,21 @@ describe('转录日志解析与增量状态机', () => {
     });
     const gen1 = JSON.stringify({ type: 'GENERIC', step_index: 2, created_at: '2026-12-26T12:00:10Z', content: 'ok' });
 
-    // step 1 已有 GENERIC（应回收旧 key），step 3 带工具在末尾（不应写入 timings.json）
+    // step 1 已有 GENERIC（应回收旧 key），step 3 带工具仍在执行中（未落盘 GENERIC）：
+    // 应立即通过纯内存瞬态观测返回速率（消除工具执行期间无速率空白），且绝不写入 timings.json
     writeTranscript(hostApp, convId, `${toolLine}\n${gen1}\n${toolLine2}\n`, Date.parse('2026-12-26T12:00:35Z'));
-    parseTranscript(hostApp, convId, [hostApp]);
+    const parsedLive = parseTranscript(hostApp, convId, [hostApp]);
     flushObservedDurations();
+
+    assert.equal(parsedLive.calls[1].step, 3);
+    assert.equal(parsedLive.calls[1].durationMs, 15000);
+    assert.equal(parsedLive.calls[1].tps, 40);
 
     const persisted1 = JSON.parse(readFileSync(join(dataDir, 'timings.json'), 'utf-8'));
     assert.equal(Object.prototype.hasOwnProperty.call(persisted1, `${convId}:1`), false);
     assert.equal(Object.prototype.hasOwnProperty.call(persisted1, `${convId}:3`), false);
 
+    // 追加 gen3（真实工具创建时间 12:00:28 -> 8000ms）后，应自动从瞬态 15000ms 无缝收敛为精确 8000ms；
     // 追加无工具纯文本回复（含 >180s 大输出）应正常捕获并持久化
     const textReply = JSON.stringify({
       type: 'PLANNER_RESPONSE',
@@ -493,6 +499,10 @@ describe('转录日志解析与增量状态机', () => {
     );
     const parsed2 = parseTranscript(hostApp, convId, [hostApp]);
     flushObservedDurations();
+
+    assert.equal(parsed2.calls[1].step, 3);
+    assert.equal(parsed2.calls[1].durationMs, 8000);
+    assert.equal(parsed2.calls[1].tps, 75);
 
     const lastCall = parsed2.calls[parsed2.calls.length - 1];
     assert.equal(lastCall.durationMs, 200000);

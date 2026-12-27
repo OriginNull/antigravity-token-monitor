@@ -39,6 +39,7 @@ const MAX_TRANSCRIPT_CACHE = 1000;
 const MAX_OVERVIEW_CACHE = 16;
 const MAX_RECENT_CALLS = 100;
 const MAX_TIMING_ENTRIES = 12_000;
+const MAX_LIVE_TOOL_DURATIONS = 500;
 const MIN_DURATION_MS = 150;
 const MIN_AVG_DURATION_MS = 400;
 const MAX_DURATION_MS = 180_000;
@@ -183,7 +184,8 @@ let timingsLoadedPath = null;
 let timingsDirty = false;
 let timingsFlushTimer = null;
 let exitHooksRegistered = false;
-const observedDurations = new Map(); // `${convId}:${step}` -> durationMs
+const observedDurations = new Map(); // `${convId}:${step}` -> durationMs（仅持久化纯文本/压缩步骤）
+const liveToolDurations = new Map(); // `${convId}:${step}` -> durationMs（纯内存瞬态观测，仅用于带工具步骤在 GENERIC 落盘前的实时展示）
 
 function flushObservedDurations() {
   if (timingsFlushTimer) {
@@ -217,6 +219,7 @@ function ensureTimingsLoaded() {
   }
   timingsLoadedPath = fp;
   observedDurations.clear();
+  liveToolDurations.clear();
   timingsDirty = false;
   try {
     if (!existsSync(fp)) return;
@@ -272,6 +275,27 @@ function deleteObservedDuration(convId, step) {
   if (!observedDurations.delete(key)) return;
   timingsDirty = true;
   scheduleTimingsFlush();
+}
+
+function getLiveToolDuration(convId, step) {
+  return liveToolDurations.get(`${convId}:${step}`) ?? null;
+}
+
+function recordLiveToolDuration(convId, step, durationMs, output) {
+  const ms = Math.round(Number(durationMs));
+  if (!Number.isFinite(ms) || !isValidStepDuration(output, ms)) return;
+  const key = `${convId}:${step}`;
+  // 锁定首次落盘观测耗时，避免工具执行期间文件状态变化引起耗时漂移
+  if (liveToolDurations.has(key)) return;
+  liveToolDurations.set(key, ms);
+  while (liveToolDurations.size > MAX_LIVE_TOOL_DURATIONS) {
+    const oldest = liveToolDurations.keys().next().value;
+    liveToolDurations.delete(oldest);
+  }
+}
+
+function deleteLiveToolDuration(convId, step) {
+  liveToolDurations.delete(`${convId}:${step}`);
 }
 
 function calcStepTps(output, durationMs) {
@@ -651,7 +675,7 @@ function createParserState(selfLower) {
     pendingDurationRemaining: 0,
     // 用于推导自动压缩 CHECKPOINT 耗时（紧跟自动续跑 PLANNER_RESPONSE 时取其起始时间）
     pendingCheckpointCall: null,
-    // 仅用于无工具调用的纯文本完成回复 / CHECKPOINT，借助文件 mtime 捕获落盘耗时
+    // 指向末尾刚落盘的完成回复：无工具/压缩持久化到 timings.json；带工具仅作纯内存瞬态观测，消除工具执行真空期无速率问题
     lastRecordCall: null,
     byteOffset: 0,
     ino: 0,
@@ -700,7 +724,7 @@ function feedTranscriptLines(state, text, fallbackMtime) {
       dt >= 0 &&
       dt < MIN_DURATION_MS &&
       target.output > 0 &&
-      target.output <= 500
+      target.output <= MAX_VALID_TPS
     ) {
       // ISO 时间戳精度为整秒，极快工具调用与下一条 GENERIC 同秒时兜底 1s（不计入均速分母）
       target.fallbackDurationMs = 1000;
@@ -759,6 +783,7 @@ function feedTranscriptLines(state, text, fallbackMtime) {
           input,
           cache,
           output,
+          hasTools,
           isCheckpoint: false,
           durationMs: null,
           fallbackDurationMs: null,
@@ -770,10 +795,9 @@ function feedTranscriptLines(state, text, fallbackMtime) {
           if (hasTools) {
             state.pendingDurationCall = callItem;
             state.pendingDurationRemaining = obj.tool_calls.length;
-          } else {
-            // 仅无工具调用的纯文本回复需要依赖文件 mtime 观测落盘耗时，避免带工具记录挤爆 timings.json
-            state.lastRecordCall = callItem;
           }
+          // 带工具步骤在工具执行期间（GENERIC 尚未落盘）走纯内存瞬态观测，无工具步骤走 timings.json 持久化
+          state.lastRecordCall = callItem;
         }
       }
       state.pendingToolFlags = [];
@@ -832,6 +856,7 @@ function feedTranscriptLines(state, text, fallbackMtime) {
           input,
           cache,
           output,
+          hasTools: false,
           isCheckpoint: true,
           durationMs: null,
           fallbackDurationMs: null,
@@ -914,17 +939,40 @@ function verifyAppendAnchor(fd, cachedState) {
 function finalizeTranscript(state, st, key, appData, dirs) {
   const selfLower = state.selfLower;
   let lastObservedOverride = null;
+  let lastObservedEstimated = false;
 
-  // 若文件最后一条有效记录是无工具的纯文本 PLANNER_RESPONSE 或 CHECKPOINT，文件 mtime 即落盘完成时间
+  // 文件最后一条有效记录是刚写完落盘的 PLANNER_RESPONSE 或 CHECKPOINT 时，文件 mtime 即落盘完成时间：
+  // - 无工具调用 / CHECKPOINT：持久化到 timings.json
+  // - 带工具调用（工具正在后台运行、GENERIC 尚未落盘）：仅记录到纯内存 liveToolDurations，消除实时空白且绝不污染 timings.json
   if (state.lastRecordCall && state.lastRecordCall.durationMs === null && state.lastRecordCall.rawTs !== null) {
-    const existingObs = getObservedDuration(selfLower, state.lastRecordCall.step);
-    if (existingObs !== null) {
-      lastObservedOverride = existingObs;
+    const target = state.lastRecordCall;
+    if (target.hasTools) {
+      const existingLive = getLiveToolDuration(selfLower, target.step);
+      if (existingLive !== null) {
+        lastObservedOverride = existingLive;
+      } else {
+        const dt = Math.round(st.mtime - target.rawTs);
+        if (isValidStepDuration(target.output, dt)) {
+          lastObservedOverride = dt;
+          recordLiveToolDuration(selfLower, target.step, dt, target.output);
+        } else if (dt >= 0 && dt < MIN_DURATION_MS && target.output > 0 && target.output <= MAX_VALID_TPS) {
+          lastObservedOverride = 1000;
+          lastObservedEstimated = true;
+        }
+      }
     } else {
-      const dt = Math.round(st.mtime - state.lastRecordCall.rawTs);
-      if (isValidStepDuration(state.lastRecordCall.output, dt)) {
-        lastObservedOverride = dt;
-        recordObservedDuration(selfLower, state.lastRecordCall.step, dt, state.lastRecordCall.output);
+      const existingObs = getObservedDuration(selfLower, target.step);
+      if (existingObs !== null) {
+        lastObservedOverride = existingObs;
+      } else {
+        const dt = Math.round(st.mtime - target.rawTs);
+        if (isValidStepDuration(target.output, dt)) {
+          lastObservedOverride = dt;
+          recordObservedDuration(selfLower, target.step, dt, target.output);
+        } else if (dt >= 0 && dt < MIN_DURATION_MS && target.output > 0 && target.output <= MAX_VALID_TPS) {
+          lastObservedOverride = 1000;
+          lastObservedEstimated = true;
+        }
       }
     }
   }
@@ -935,10 +983,16 @@ function finalizeTranscript(state, st, key, appData, dirs) {
     let durationMs = c.durationMs;
     let durationEstimated = false;
     if (durationMs !== null) {
-      // 若已由 GENERIC / 自动压缩精确推导耗时，温和回收旧版残留的 timings.json 冗余条目
+      // 若已由 GENERIC / 自动压缩精确推导耗时，回收旧版 timings.json 冗余条目并释放内存瞬态观测
       deleteObservedDuration(selfLower, c.step);
+      deleteLiveToolDuration(selfLower, c.step);
+    } else if (c === state.lastRecordCall && lastObservedOverride !== null) {
+      durationMs = lastObservedOverride;
+      durationEstimated = lastObservedEstimated;
     } else {
-      const obs = c === state.lastRecordCall && lastObservedOverride !== null ? lastObservedOverride : getObservedDuration(selfLower, c.step);
+      const obs = c.hasTools
+        ? (getLiveToolDuration(selfLower, c.step) ?? getObservedDuration(selfLower, c.step))
+        : getObservedDuration(selfLower, c.step);
       if (obs !== null && isValidStepDuration(c.output, obs)) {
         durationMs = obs;
       } else if (c.fallbackDurationMs !== null) {
